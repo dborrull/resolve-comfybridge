@@ -1,0 +1,73 @@
+==== ComfyBridge probe ==== Fri Nov 20 18:17:00 2026
+temp dir: C:\Users\<user>\AppData\Local\Temp\comfybridge_probe
+--- 1. Lua runtime
+_VERSION                     Lua 5.1  (0.00s cpu)
+jit                          LuaJIT 2.1.0-beta3 Windows x64  (0.00s cpu)
+ffi                          available  (0.00s cpu)
+io.popen                     function  (0.00s cpu)
+os.execute                   function  (0.00s cpu)
+bmd table                    table  (0.00s cpu)
+fusion global                nil  (0.00s cpu)
+self.Comp                    cdata<struct FusionDoc *>: 0x0143e7e2c100  (0.00s cpu)
+FuVersion / app              n/a  (2.05s cpu)
+--- 2. Processes
+os.execute exit              true  (0.11s cpu)
+where python                 C:\Users\<user>\AppData\Local\Programs\Python\Python313\python.exe
+C:\Users\<user>\AppData\Local\Microsoft\WindowsApps\python.exe  (0.17s cpu)
+python --version             Python 3.13.9  (0.12s cpu)
+py -3 --version              Python 3.13.9  (0.13s cpu)
+curl --version               curl 8.22.0 (Windows) libcurl/8.22.0 Schannel zlib/1.3.2 WinIDN WinLDAP  (0.12s cpu)
+detached launch              returned after 0s (marker checked at the end)  (0.14s cpu)
+--- 3. HTTP
+curl system_stats            {"system": {"os": "win32", "ram_total": 34263015424, "ram_free": 13572108288, "comfyui_version": "0.38.2", "required_frontend_version": "1.53.6", "installed_templates_version": "0.11.74", "required_te  (0.13s cpu)
+python urllib                b'{"system": {"os": "win32", "ram_total": 34263015424, "ram_free": 13554335744, "comfyui_version": "0.38.2", "required_frontend_version": "1.53.6", "installed_templates_version": "0.11.74", "required_te'  (0.27s cpu)
+python numpy / OpenEXR       {'numpy': True, 'OpenEXR': False, 'PyOpenColorIO': False, 'PIL': True}  (0.16s cpu)
+--- 4. Input image
+size                         1920x1080  (0.00s cpu)
+depth                        8  (1=int8 2=int16 3=float16 4=float32 per SDK)  (0.00s cpu)
+DataWindow                   0,0 - 1920,1080  (0.00s cpu)
+XScale/YScale                1 1  (0.00s cpu)
+pixel 959,539                R=0.33691 G=0.35587 B=0.26521 A=1.00000  (0.00s cpu)
+pixel 191,107                R=0.08248 G=0.09129 B=0.05173 A=1.00000  (0.00s cpu)
+pixel 1727,971               R=0.14176 G=0.10640 B=0.08839 A=1.00000  (0.00s cpu)
+pixel 479,809                R=0.36991 G=0.30440 B=0.26374 A=1.00000  (0.00s cpu)
+pixel 1439,269               R=0.11055 G=0.12595 B=0.04108 A=1.00000  (0.00s cpu)
+max R/G/B (sparse scan)      min=-0.00033 max=0.95249 (max>1 or min<0 => scene-linear / log-ish, not clamped display)  (0.00s cpu)
+metadata:
+  GammaSpace = {
+    LinearLimit = 0
+    LinearSlope = 1
+    Gamma = 1
+  }
+  Filename = <source clip>
+  ColorSpace = {
+    RedChromaY = 0.33
+    GreenChromaX = 0.3
+    GreenChromaY = 0.6
+    BlueChromaX = 0.15
+    BlueChromaY = 0.06
+    WhitePointX = 0.3127
+    WhitePointY = 0.329
+    RedChromaX = 0.64
+  }
+Metadata                     dumped above  (0.00s cpu)
+--- 5. Clip() write / read
+make test copy (pixel 0,0 R=5.0) R=5.00000 G=-0.25000 B=0.12346 A=1.00000  (0.00s cpu)
+Clip methods                 cdata :   (0.00s cpu)
+write exr backslash t=0      PutFrame->false Close=true  file: NOT written  (C:\Users\<user>\AppData\Local\Temp\comfybridge_probe\v1.exr)  (0.00s cpu)
+write exr forward-slash t=0  PutFrame->false Close=true  file: NOT written  (C:\Users\<user>\AppData\Local\Temp\comfybridge_probe\v2.exr)  (0.00s cpu)
+write exr t=req.Time         PutFrame->false Close=true  file: NOT written  (C:\Users\<user>\AppData\Local\Temp\comfybridge_probe\v3.exr)  (0.00s cpu)
+write exr Temp: pathmap      PutFrame->false Close=true  file: NOT written  (C:\Users\<user>\AppData\Local\Temp\comfybridge_probe\v4.exr)  (0.00s cpu)
+write exr numbered v5.0000   PutFrame->false Close=true  file: NOT written  (C:\Users\<user>\AppData\Local\Temp\comfybridge_probe\v5.0000.exr)  (0.00s cpu)
+write jpg (like Rembg)       PutFrame->false Close=true  file: NOT written  (C:\Users\<user>\AppData\Local\Temp\comfybridge_probe\v6.jpg)  (0.00s cpu)
+write png                    PutFrame->false Close=true  file: NOT written  (C:\Users\<user>\AppData\Local\Temp\comfybridge_probe\v7.png)  (0.00s cpu)
+files in temp dir            probe_fuse_yrgb.log raw_preview.png ref.exr  (0.10s cpu)
+read ref.exr                 64x64  px(0,0) R=0.50000 G=0.50000 B=0.50000 A=0.50000  (0.00s cpu)
+--- 6. Raw float I/O with ffi
+dump RGBA float32 (GetPixel loop) 1920x1080 read 0.01s, write 0.02s  (0.04s cpu)
+load RGBA float32 (SetPixel loop) 0.01s  px(959,539) R=0.33691 G=0.35587 B=0.26521 A=1.00000  (0.04s cpu)
+--- 7. Temporal access
+GetSource(t-1)               1920x1080  px(959,539) R=0.63803 G=0.64346 B=0.64221 A=1.00000  (0.19s cpu)
+GetSource(t+1)               1920x1080  px(959,539) R=0.19099 G=0.18375 B=0.14748 A=1.00000  (0.02s cpu)
+GetSource(t+10)              1920x1080  px(959,539) R=0.06791 G=0.07997 B=0.04612 A=1.00000  (0.03s cpu)
+detached marker exists       not yet (check C:\Users\<user>\AppData\Local\Temp\comfybridge_probe\bg_marker.txt)  (0.00s cpu)

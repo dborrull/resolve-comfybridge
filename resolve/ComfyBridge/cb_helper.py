@@ -1,0 +1,519 @@
+# ComfyBridge for DaVinci Resolve - by David Borrull
+# MIT License - Copyright (c) 2026 David Borrull. See LICENSE.
+"""External helper of the ComfyBridge Fuse. Runs with the system Python (numpy + PIL),
+outside Resolve: Resolve Free has no Python scripting since 21.1, and Fuses cannot
+do HTTP or write image files on their own. The Fuse launches it with io.popen /
+start and talks to it through files.
+
+    cb_helper.py index    --out FILE                      library -> FILE (lines)
+    cb_helper.py describe --workflow PATH --server S --out FILE
+    cb_helper.py test     --server S --out FILE
+    cb_helper.py run      JOBDIR                          (in its own console window)
+
+Lines written for the Fuse: fields separated by TAB; TAB, newline and backslash
+inside values are escaped as \\t, \\n, \\\\.
+"""
+
+import argparse
+import json
+import os
+import sys
+import time
+import traceback
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import numpy as np  # noqa: E402
+
+import cb_colour  # noqa: E402
+import cb_io  # noqa: E402
+from comfybridge import sequence as seq  # noqa: E402
+from comfybridge.client import ComfyClient, ComfyError, is_cloud  # noqa: E402
+from comfybridge.workflows import (SAVE_TYPES, adapt_for_cloud, apply_server_options,  # noqa: E402
+                                   build_prompt, cloud_unsupported, find_node, library_kind,
+                                   load_workflow, output_images, param_specs,
+                                   resolve_model_files, scan_library, wait_for)
+
+VERSION = "0.1.0"
+
+# parameter slots of the Fuse (must match ComfyBridge.fuse)
+SLOTS = {"num": 10, "text": 4, "combo": 6, "bool": 4}
+
+
+# ---- small utils -------------------------------------------------------------
+def esc(v):
+    s = "" if v is None else str(v)
+    return s.replace("\\", "\\\\").replace("\t", "\\t").replace("\r", "").replace("\n", "\\n")
+
+
+def write_lines(path, rows):
+    text = "\n".join("\t".join(esc(f) for f in r) for r in rows) + "\n"
+    tmp = path + ".part"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    if os.path.exists(path):
+        os.remove(path)
+    os.rename(tmp, path)
+
+
+def library_dir():
+    """COMFY_BRIDGE_WORKFLOWS, else the Nuke library (shared with Export to ComfyBridge),
+    else Documents/ComfyBridge/workflows."""
+    env = os.environ.get("COMFY_BRIDGE_WORKFLOWS")
+    if env:
+        return env
+    nuke = os.path.join(os.path.expanduser("~"), ".nuke", "comfy_bridge_workflows")
+    if os.path.isdir(nuke):
+        return nuke
+    return os.path.join(os.path.expanduser("~"), "Documents", "ComfyBridge", "workflows")
+
+
+def server_of(s):
+    s = (s or "").strip()
+    return s or "127.0.0.1:8188"
+
+
+# ---- index / describe / test -----------------------------------------------
+def cmd_index(args):
+    folder = library_dir()
+    rows = [("dir", folder)]
+    for name, path in sorted(scan_library(folder).items(), key=lambda kv: kv[0].lower()):
+        try:
+            _wf, meta = load_workflow(path)
+        except Exception:
+            continue
+        rows.append(("wf", os.path.basename(path), name, library_kind(meta),
+                     (meta.get("description") or "").split("\n")[0][:200]))
+    write_lines(args.out, rows)
+
+
+def find_workflow(ref):
+    """A library file name or a full path."""
+    if os.path.isfile(ref):
+        return ref
+    p = os.path.join(library_dir(), ref)
+    if os.path.isfile(p):
+        return p
+    raise ComfyError("Workflow not found: %s" % ref)
+
+
+def unsupported(meta):
+    """Features of the Nuke version this Resolve version does not have yet."""
+    out = []
+    if meta.get("mask_node"):
+        out.append("a mask input")
+    if meta.get("inputs"):
+        out.append("extra inputs (%s)" % ", ".join(
+            str(d.get("label") or d.get("node")) for d in meta["inputs"]))
+    return out
+
+
+def specs_with_server(wf, meta, server, offline_ok=True):
+    specs = param_specs(wf, meta)
+    note = ""
+    try:
+        client = ComfyClient(server, timeout=5)
+        missing = apply_server_options(wf, specs, client.object_info)
+        if missing:
+            note = "not on the server: " + "; ".join(missing)
+    except Exception as e:
+        if not offline_ok:
+            raise
+        note = "model lists not read (%s)" % str(e).split("\n")[0]
+    return specs, note
+
+
+def slot_kind(spec):
+    if spec["type"] == "bool":
+        return "bool"
+    if spec["type"] in ("int", "float"):
+        return "num"
+    if spec.get("options"):
+        return "combo"
+    return "text"
+
+
+def assign_slots(specs):
+    """[(kind, index 1.., spec)] and the specs left out (more than the Fuse has)."""
+    used = dict((k, 0) for k in SLOTS)
+    out, left = [], []
+    for s in specs:
+        k = slot_kind(s)
+        if used[k] < SLOTS[k]:
+            used[k] += 1
+            out.append((k, used[k], s))
+        elif k == "combo" and used["text"] < SLOTS["text"]:
+            used["text"] += 1
+            out.append(("text", used["text"], s))
+        else:
+            left.append(s)
+    return out, left
+
+
+def cmd_describe(args):
+    path = find_workflow(args.workflow)
+    wf, meta = load_workflow(path)
+    specs, note = specs_with_server(wf, meta, server_of(args.server))
+    slots, left = assign_slots(specs)
+    kind = seq.sequence_kind(meta)
+    rows = [("meta", "file", os.path.basename(path)),
+            ("meta", "name", meta.get("name") or os.path.splitext(os.path.basename(path))[0]),
+            ("meta", "desc", (meta.get("description") or "")[:600]),
+            ("meta", "output", meta.get("output", "data")),
+            ("meta", "sequence", kind),
+            ("meta", "mode", "sequence" if kind == seq.SEQ_TEMPORAL else "frames"),
+            ("meta", "work_size", int(meta.get("work_size") or 0)),
+            ("meta", "send_exposure", 0 if meta.get("send_exposure") is False else 1)]
+    if note:
+        rows.append(("meta", "warn", note))
+    miss = unsupported(meta)
+    if miss:
+        rows.append(("meta", "warn", "needs %s: not in the Resolve version yet" % " and ".join(miss)))
+    if left:
+        rows.append(("meta", "warn", "%d parameters do not fit in the node: %s"
+                     % (len(left), ", ".join(s["label"] for s in left))))
+    if is_cloud(server_of(args.server)) and cloud_unsupported(wf):
+        rows.append(("meta", "warn", "not for Comfy Cloud: " + ", ".join(cloud_unsupported(wf))))
+    for kind_, i, s in slots:
+        tip = s.get("tooltip") or ""
+        if kind_ == "num":
+            lo, hi = s.get("min"), s.get("max")
+            d = s["default"]
+            if lo is None:
+                lo = 0 if s["type"] == "int" else min(0.0, float(d))
+            if hi is None:
+                hi = max(float(d) * 2, 1.0) if s["type"] == "float" else max(int(d) * 2, 10)
+                if s["input"] in ("seed", "noise_seed"):
+                    hi = max(1000, int(d))
+            rows.append(("slot", "num", i, s["knob"], s["label"], d, lo, hi,
+                         1 if s["type"] == "int" else 0, tip))
+        elif kind_ == "bool":
+            rows.append(("slot", "bool", i, s["knob"], s["label"], 1 if s["default"] else 0, tip))
+        elif kind_ == "combo":
+            opts = [str(o) for o in s["options"]]
+            d = str(s["default"])
+            idx = opts.index(d) if d in opts else 0
+            rows.append(("slot", "combo", i, s["knob"], s["label"], idx, "\x1f".join(opts), tip))
+        else:
+            rows.append(("slot", "text", i, s["knob"], s["label"], s["default"], tip))
+    write_lines(args.out, rows)
+
+
+def cmd_test(args):
+    server = server_of(args.server)
+    c = ComfyClient(server, timeout=5)
+    try:
+        info = c.check()
+        if c.cloud:
+            msg = "Comfy Cloud OK (%s)" % (info.get("email") or info.get("name") or "key accepted")
+        else:
+            msg = "ComfyUI %s OK at %s" % (info.get("system", {}).get("comfyui_version", "?"), c.base)
+        rows = [("ok", msg)]
+    except Exception as e:
+        rows = [("error", str(e).split("\n")[0])]
+    write_lines(args.out, rows)
+
+
+# ---- run ---------------------------------------------------------------------
+class Job(object):
+    def __init__(self, jobdir):
+        self.dir = jobdir
+        with open(os.path.join(jobdir, "job.json"), "r", encoding="utf-8") as f:
+            self.j = json.load(f)
+        self.log_f = open(os.path.join(jobdir, "job.log"), "a", encoding="utf-8")
+
+    def path(self, *p):
+        return os.path.join(self.dir, *p)
+
+    def log(self, msg):
+        line = "%s  %s" % (time.strftime("%H:%M:%S"), msg)
+        print(line)
+        self.log_f.write(line + "\n")
+        self.log_f.flush()
+
+    def status(self, state, msg):
+        """state: running / done / error / cancelled. One line the Fuse shows."""
+        self.log(msg)
+        with open(self.path("status.txt"), "w", encoding="utf-8") as f:
+            f.write("%s\t%s\n" % (state, esc(msg)))
+
+
+def work_dims(w, h, ws):
+    if not ws or ws <= 0:
+        return w, h
+    s = float(ws) / max(w, h)
+    return max(32, int(np.floor(w * s / 32 + 0.5)) * 32), max(32, int(np.floor(h * s / 32 + 0.5)) * 32)
+
+
+def param_values(job_params, specs):
+    """{(node, input): value} from the Fuse's values (keyed by spec knob id)."""
+    by_knob = dict((s["knob"], s) for s in specs)
+    out = {}
+    for knob, val in (job_params or {}).items():
+        s = by_knob.get(knob)
+        if not s:
+            continue
+        t = s["type"]
+        try:
+            if t == "bool":
+                v = bool(val) and val not in ("0", "false")
+            elif t == "int":
+                v = int(round(float(val)))
+            elif t == "float":
+                v = float(val)
+            else:
+                v = str(val)
+        except (TypeError, ValueError):
+            continue
+        out[(s["node"], s["input"])] = v
+        for a in s.get("also") or []:
+            out[(a[0], a[1])] = v
+    return out
+
+
+def run(job):
+    j = job.j
+    t0 = time.time()
+    server = server_of(j.get("server"))
+    client = ComfyClient(server)
+    job.status("running", "Connecting to %s" % client.label)
+    client.check()
+
+    path = find_workflow(j["workflow"])
+    wf, meta = load_workflow(path)
+    miss = unsupported(meta)
+    if miss:
+        raise ComfyError("This workflow needs %s, which the Resolve version does not have yet."
+                         % " and ".join(miss))
+    if client.cloud and cloud_unsupported(wf):
+        adapt_for_cloud(wf)  # raises with the list
+    for m in resolve_model_files(wf, client.object_info):
+        job.log("model not found on the server: " + m)
+    load_id = find_node(wf, str(meta.get("plate_node") or ""), ("LoadImage",))
+    save_id = find_node(wf, str(meta.get("save_node") or ""), SAVE_TYPES)
+    specs = param_specs(wf, meta)
+    # values read by the node's panel at Send (reliable); the render-side read is the fallback
+    knobs, warnings = j.get("params") or {}, j.get("param_warnings") or []
+    try:
+        snap = json.loads(j.get("params_snapshot") or "null")
+    except ValueError:
+        snap = None
+    if isinstance(snap, dict) and isinstance(snap.get("params"), dict):
+        knobs = dict(knobs, **snap["params"])
+        warnings = snap.get("bad") or []
+    params = param_values(knobs, specs)
+    for w in warnings:
+        job.log("could not read %s in the node: the workflow default is used" % w)
+    for (nid, inp), v in sorted(params.items()):
+        job.log("param %s.%s = %s" % (nid, inp, (str(v)[:80] + "...") if len(str(v)) > 80 else v))
+
+    out_type = j.get("output", "auto")
+    is_data = (meta.get("output", "data") == "data") if out_type == "auto" else out_type == "data"
+    exposure = float(j.get("exposure") or 0.0)
+    if meta.get("send_exposure") is False and exposure:
+        job.log("send exposure set to 0: this workflow does not keep the exposure it gets")
+        exposure = 0.0
+    rt = cb_colour.RoundTrip(j.get("gamma"), j.get("colorspace"), j.get("send", "auto"),
+                             exposure, j.get("project", "auto"))
+    job.log("colour: " + rt.describe() + ("; result is data (raw)" if is_data else ""))
+
+    frames = [int(f) for f in j["frames"]]
+    mode = j.get("mode", "frames")
+    kind = seq.sequence_kind(meta)
+    if mode == "sequence":
+        seq.check_mode(kind, len(frames), meta)
+
+    # 1. plate frames -> display PNGs
+    in_dir = job.path("_in")
+    os.makedirs(in_dir, exist_ok=True)
+    plate_png, plate_size, alphas = {}, None, {}
+    work = None
+    for i, f in enumerate(frames):
+        job.status("running", "Preparing frame %d (%d/%d)" % (f, i + 1, len(frames)))
+        img = cb_io.read_cbf(job.path("plate.%04d.cbf" % f))
+        plate_size = (img.shape[1], img.shape[0])
+        work = work_dims(plate_size[0], plate_size[1], int(j.get("work_size") or 0))
+        disp = rt.to_display(img[..., :3])
+        disp = cb_io.resize(disp, work[0], work[1])
+        p = os.path.join(in_dir, "plate.%04d.png" % f)
+        cb_io.write_png8(p, disp)
+        plate_png[f] = p
+        alphas[f] = img[..., 3]
+
+    name = j.get("node_name") or "ComfyBridge"
+    info_base = {"version": VERSION, "host": "resolve", "node": name, "comp": j.get("comp", ""),
+                 "workflow": os.path.basename(path), "workflow_name": meta.get("name") or "",
+                 "server": "cloud" if client.cloud else "local",
+                 "params": dict(("%s.%s" % k, v) for k, v in sorted(params.items())),
+                 "knobs": j.get("settings") or {}, "time": time.strftime("%Y-%m-%dT%H:%M:%S")}
+
+    def info(chunk):
+        d = dict(info_base)
+        d["frames"] = [chunk[0], chunk[-1]]
+        return json.loads(json.dumps(d, default=str))
+
+    out_dir = job.path("_out")
+    os.makedirs(out_dir, exist_ok=True)
+    results = {}   # output frame number -> downloaded file
+    label = "Comfy Cloud" if client.cloud else "ComfyUI"
+    pending = []
+    try:
+        if mode == "sequence":
+            ratio = seq.frame_ratio(meta)
+            cons = seq.constraints(meta)
+            chunks = seq.make_chunks(frames, int(j.get("chunk") or 0), kind)
+            if ratio != 1 and len(chunks) > 1:
+                chunks = [list(frames)]
+            uploaded = {}
+            for i, f in enumerate(frames):
+                job.status("running", "Uploading frame %d (%d/%d)" % (f, i + 1, len(frames)))
+                uploaded[f] = client.upload_image(plate_png[f], "%s_seq_%04d.png" % (name, f))
+            prompts = []
+            for ci, chunk in enumerate(chunks):
+                names, _ = seq.pad_names([uploaded[f] for f in chunk], cons.get("frames_rule"))
+                p = build_prompt(wf, load_id, save_id, names[0], "comfy_bridge/%s_seq_c%02d" % (name, ci),
+                                 is_data, True, params)
+                p = seq.expand_to_sequence(p, load_id, names)
+                batch_id = ("cbseq_%s_b00" % load_id) if len(names) <= seq.BATCH_MAX else ("cbseq_%s_ball" % load_id)
+                if batch_id in p:
+                    seq.apply_size_multiple(p, batch_id, save_id, work[0], work[1], cons.get("size_multiple"),
+                                            float(meta.get("output_scale", 1) or 1))
+                prompts.append(adapt_for_cloud(p) if client.cloud else p)
+            with open(job.path("prompt.json"), "w", encoding="utf-8") as fp:
+                json.dump(prompts[0], fp, indent=1)
+            jobs = [client.queue(p, info(c)) for p, c in zip(prompts, chunks)]
+            pending = list(jobs)
+            first_out = frames[0]
+            for ci, chunk in enumerate(chunks):
+                job.status("running", "%s working on frames %d-%d (job %d/%d)"
+                           % (label, chunk[0], chunk[-1], ci + 1, len(chunks)))
+                hist = wait_for(client, jobs[ci], pending=jobs[ci:])
+                imgs = output_images(hist, save_id)
+                nums = seq.output_frames(chunk, len(imgs), ratio, first_out)
+                for num, im in zip(nums, imgs):
+                    ext = os.path.splitext(im["filename"])[1].lower() or ".png"
+                    results[num] = client.download(im, os.path.join(out_dir, "result.%04d%s" % (num, ext)))
+                first_out = (nums[-1] + 1) if nums else first_out
+                pending = jobs[ci + 1:]
+        else:
+            jobs = []
+            for i, f in enumerate(frames):
+                job.status("running", "Uploading frame %d (%d/%d)" % (f, i + 1, len(frames)))
+                img_name = client.upload_image(plate_png[f], "%s_%04d.png" % (name, f))
+                p = build_prompt(wf, load_id, save_id, img_name, "comfy_bridge/%s_%04d" % (name, f),
+                                 is_data, True, params)
+                if client.cloud:
+                    p = adapt_for_cloud(p)
+                if not jobs:
+                    with open(job.path("prompt.json"), "w", encoding="utf-8") as fp:
+                        json.dump(p, fp, indent=1)
+                jobs.append((f, client.queue(p, info([f]))))
+                pending = [x[1] for x in jobs]
+            for i, (f, pid) in enumerate(jobs):
+                job.status("running", "%s working on frame %d (%d/%d)" % (label, f, i + 1, len(jobs)))
+                hist = wait_for(client, pid, pending=[x[1] for x in jobs[i:]])
+                imgs = output_images(hist, save_id)
+                if not imgs:
+                    raise ComfyError("Frame %d returned no image." % f)
+                ext = os.path.splitext(imgs[0]["filename"])[1].lower() or ".png"
+                results[f] = client.download(imgs[0], os.path.join(out_dir, "result.%04d%s" % (f, ext)))
+                pending = [x[1] for x in jobs[i + 1:]]
+    except KeyboardInterrupt:
+        client.interrupt(pending)
+        raise
+
+    # 3. back to the plate's space -> raw frames for the Fuse (+ EXR for a Loader)
+    if not results:
+        raise ComfyError("Nothing came back from %s." % label)
+    named = None if is_data else meta.get("out_colorspace")
+    match = meta.get("match_format", True) is not False
+    if j.get("match_format") in ("on", "off"):
+        match = j["match_format"] == "on"
+    size = None
+    for i, (num, src) in enumerate(sorted(results.items())):
+        job.status("running", "Converting frame %d (%d/%d)" % (num, i + 1, len(results)))
+        img, attrs = cb_io.read_image(src)
+        rgb, a = img[..., :3], img[..., 3:4]
+        if is_data:
+            out_rgb = rgb
+        elif named:
+            out_rgb = rt.from_named(rgb, named)
+        else:
+            out_rgb = rt.from_display(rgb)
+        if match and plate_size and (img.shape[1], img.shape[0]) != plate_size:
+            out_rgb = cb_io.resize(out_rgb, plate_size[0], plate_size[1])
+            a = cb_io.resize(a, plate_size[0], plate_size[1])
+        if not meta.get("matte") and num in alphas and alphas[num].shape == out_rgb.shape[:2]:
+            a = alphas[num][..., None]   # keep the plate alpha on colour / data results
+        out = np.concatenate([out_rgb, a], axis=2).astype(np.float32)
+        size = (out.shape[1], out.shape[0])
+        cb_io.write_cbf(job.path("result.%04d.cbf" % num), out)
+        keep = [(k, v) for k, v in attrs.items() if k in ("prompt", "workflow", "comfybridge")]
+        cb_io.write_exr(job.path("result.%04d.exr" % num), out, half=not is_data, attrs=keep)
+    nums = sorted(results)
+    cb_io.write_json(job.path("done.json"), {"frames": nums, "width": size[0], "height": size[1],
+                                             "data": is_data, "seconds": round(time.time() - t0, 1)})
+    job.status("done", "%s: %d frame(s) %d-%d, %dx%d, %.0f s" % (
+        os.path.basename(job.dir), len(nums), nums[0], nums[-1], size[0], size[1], time.time() - t0))
+
+
+def cmd_run(args):
+    job = Job(args.jobdir)
+    print("ComfyBridge for Resolve %s - job %s" % (VERSION, args.jobdir))
+    ok = False
+    try:
+        run(job)
+        ok = True
+        print("\nDone. In Resolve, press 'load result' on the ComfyBridge node.")
+    except KeyboardInterrupt:
+        job.status("cancelled", "Cancelled by the user.")
+    except ComfyError as e:
+        job.status("error", str(e))
+    except Exception as e:
+        job.log(traceback.format_exc())
+        job.status("error", "%s: %s" % (type(e).__name__, e))
+    finally:
+        job.log_f.close()
+    if not args.no_wait:
+        if ok:
+            time.sleep(4)
+        else:
+            try:
+                input("\nPress Enter to close this window.")
+            except (EOFError, KeyboardInterrupt):
+                pass
+    return 0 if ok else 1
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="cb_helper")
+    sub = ap.add_subparsers(dest="cmd")
+    p = sub.add_parser("index")
+    p.add_argument("--out", required=True)
+    p = sub.add_parser("describe")
+    p.add_argument("--workflow", required=True)
+    p.add_argument("--server", default="")
+    p.add_argument("--out", required=True)
+    p = sub.add_parser("test")
+    p.add_argument("--server", default="")
+    p.add_argument("--out", required=True)
+    p = sub.add_parser("run")
+    p.add_argument("jobdir")
+    p.add_argument("--no-wait", action="store_true")
+    args = ap.parse_args(argv)
+    if args.cmd == "run":
+        return cmd_run(args)
+    try:
+        {"index": cmd_index, "describe": cmd_describe, "test": cmd_test}[args.cmd](args)
+    except Exception as e:
+        out = getattr(args, "out", None)
+        if out:
+            write_lines(out, [("error", str(e).split("\n")[0])])
+        print("error: %s" % e)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

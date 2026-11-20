@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+*.part
+*.cbf
+*.exr
+*.png
+resolve/ComfyBridge/python.txt
+.DS_Store
+Thumbs.db

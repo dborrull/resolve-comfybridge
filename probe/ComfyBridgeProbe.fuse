@@ -1,0 +1,365 @@
+--[[
+ComfyBridge Probe (Fuse) - feasibility checks for a ComfyBridge port to DaVinci Resolve / Fusion.
+
+Answers, from inside a Fuse (works in Resolve Free and Studio, no Resolve scripting API):
+  1. Lua runtime: version, LuaJIT, ffi, io / os availability.
+  2. Launching processes: io.popen / os.execute, system Python, curl.exe.
+  3. HTTP to ComfyUI (127.0.0.1:8188) through curl.exe and through Python urllib.
+  4. Image I/O with Clip(): write float EXR + 8-bit PNG, read them back, check values > 1 survive.
+  5. Colour: what the Fuse receives (bit depth, sample pixel values, metadata) so we know
+     whether the Fusion page hands us scene-linear (RCM / ACES) or display-referred (YRGB) data.
+
+Usage: Fusion page > Shift+Space > "ComfyBridge Probe", connect it after a MediaIn, view it,
+tick "run probe" (it runs once per tick). Results go to the Console and to
+%TEMP%\comfybridge_probe\probe_fuse.log
+]]
+
+FuRegisterClass("ComfyBridgeProbe", CT_Tool, {
+    REGS_Name = "ComfyBridge Probe",
+    REGS_Category = "ComfyBridge",
+    REGS_OpIconString = "CBP",
+    REGS_OpDescription = "ComfyBridge feasibility probe",
+    REG_NoMotionBlurCtrls = true,
+    REG_NoBlendCtrls = true,
+    REG_OpNoMask = true,
+    REG_Fuse_NoEdit = false,
+    REG_Fuse_NoReload = false,
+})
+
+function Create()
+    -- image ports first: if a later control fails, the node still gets its connectors
+    InImage = self:AddInput("Input", "Input", {LINKID_DataType = "Image", LINK_Main = 1})
+    OutImage = self:AddOutput("Output", "Output", {LINKID_DataType = "Image", LINK_Main = 1})
+    InRun = self:AddInput("run probe", "RunProbe", {
+        LINKID_DataType = "Number",
+        INPID_InputControl = "CheckboxControl",
+        INP_Default = 0,
+        INP_DoNotifyChanged = true,
+    })
+    InServer = self:AddInput("server", "Server", {
+        LINKID_DataType = "Text",
+        INPID_InputControl = "TextEditControl",
+        TEC_Lines = 1,
+    })
+end
+
+local SEP = package.config:sub(1, 1)
+local IS_WIN = SEP == "\\"
+local LOG = {}
+
+local function log(...)
+    local parts = {}
+    for i = 1, select("#", ...) do parts[#parts + 1] = tostring(select(i, ...)) end
+    local line = table.concat(parts, " ")
+    LOG[#LOG + 1] = line
+    print("[CB probe] " .. line)
+end
+
+local function tmpdir()
+    local t = os.getenv("TEMP") or os.getenv("TMPDIR") or "/tmp"
+    local d = t .. SEP .. "comfybridge_probe"
+    if IS_WIN then os.execute('if not exist "' .. d .. '" mkdir "' .. d .. '"')
+    else os.execute('mkdir -p "' .. d .. '"') end
+    return d
+end
+
+local function sh(cmd)
+    local ok, res = pcall(function()
+        local h = io.popen(cmd .. " 2>&1")
+        if not h then return "<io.popen returned nil>" end
+        local out = h:read("*a")
+        h:close()
+        return out
+    end)
+    if not ok then return "<error: " .. tostring(res) .. ">" end
+    return (res or ""):gsub("%s+$", "")
+end
+
+local function try(label, fn)
+    local t0 = os.clock()
+    local ok, res = pcall(fn)
+    log(string.format("%-28s %s  (%.2fs cpu)", label, ok and tostring(res) or ("ERROR " .. tostring(res)), os.clock() - t0))
+    return ok, res
+end
+
+local function px(img, x, y)
+    local p = Pixel()
+    img:GetPixel(x, y, p)
+    return p
+end
+
+local function fmtpx(p)
+    return string.format("R=%.5f G=%.5f B=%.5f A=%.5f", p.R, p.G, p.B, p.A)
+end
+
+local function dump(t, prefix, depth)
+    depth = depth or 0
+    if type(t) ~= "table" or depth > 3 then return end
+    for k, v in pairs(t) do
+        if type(v) == "table" then
+            log(prefix .. tostring(k) .. " = {")
+            dump(v, prefix .. "  ", depth + 1)
+            log(prefix .. "}")
+        else
+            log(prefix .. tostring(k) .. " = " .. tostring(v))
+        end
+    end
+end
+
+local function probe(img, req)
+    LOG = {}
+    local dir = tmpdir()
+    log("==== ComfyBridge probe ====", os.date())
+    log("temp dir:", dir)
+
+    -- 1. Lua runtime
+    log("--- 1. Lua runtime")
+    try("_VERSION", function() return _VERSION end)
+    try("jit", function() return jit and (jit.version .. " " .. jit.os .. " " .. jit.arch) or "no LuaJIT" end)
+    try("ffi", function() local f = require("ffi"); return f and "available" or "nil" end)
+    try("io.popen", function() return type(io.popen) end)
+    try("os.execute", function() return type(os.execute) end)
+    try("bmd table", function() return type(bmd) end)
+    try("fusion global", function() return type(fusion) end)
+    try("self.Comp", function() return tostring(self.Comp) end)
+    try("FuVersion / app", function()
+        local a = fusion or (bmd and bmd.scriptapp and bmd.scriptapp("Fusion"))
+        return a and tostring(a.Version) or "n/a"
+    end)
+
+    -- 2. Processes
+    log("--- 2. Processes")
+    try("os.execute exit", function() return tostring(os.execute(IS_WIN and "cmd /c exit 0" or "true")) end)
+    try("where python", function() return sh(IS_WIN and "where python" or "which python3") end)
+    try("python --version", function() return sh(IS_WIN and "python --version" or "python3 --version") end)
+    try("py -3 --version", function() return IS_WIN and sh("py -3 --version") or "n/a" end)
+    try("curl --version", function() return (sh("curl --version")):match("[^\n]*") end)
+    -- non-blocking launch: write a marker from a detached process
+    local marker = dir .. SEP .. "bg_marker.txt"
+    os.remove(marker)
+    try("detached launch", function()
+        local cmd
+        if IS_WIN then
+            cmd = 'start "" /B cmd /c "ping -n 2 127.0.0.1 >nul & echo done > "' .. marker .. '""'
+        else
+            cmd = '(sleep 1; echo done > "' .. marker .. '") &'
+        end
+        local t0 = os.time()
+        os.execute(cmd)
+        return "returned after " .. (os.time() - t0) .. "s (marker checked at the end)"
+    end)
+
+    -- 3. HTTP to ComfyUI
+    log("--- 3. HTTP")
+    local server = "http://127.0.0.1:8188"
+    pcall(function()
+        local v = InServer:GetValue(req).Value
+        if v and v ~= "" then server = v end
+    end)
+    try("curl system_stats", function()
+        return (sh('curl -s -m 3 "' .. server .. '/system_stats"')):sub(1, 200)
+    end)
+    try("python urllib", function()
+        local py = IS_WIN and "python" or "python3"
+        local code = "import urllib.request,sys;print(urllib.request.urlopen(sys.argv[1]+'/system_stats',timeout=3).read()[:200])"
+        return sh(py .. ' -c "' .. code .. '" ' .. server)
+    end)
+    try("python numpy / OpenEXR", function()
+        local py = IS_WIN and "python" or "python3"
+        return sh(py .. ' -c "import importlib.util as u;print({m:bool(u.find_spec(m)) for m in (\'numpy\',\'OpenEXR\',\'PyOpenColorIO\',\'PIL\')})"')
+    end)
+
+    -- 4. Image info + colour sample
+    log("--- 4. Input image")
+    try("size", function() return img.Width .. "x" .. img.Height end)
+    try("depth", function() return tostring(img.Depth) .. "  (1=int8 2=int16 3=float16 4=float32 per SDK)" end)
+    try("DataWindow", function()
+        local d = img.DataWindow
+        return d and (d.left .. "," .. d.bottom .. " - " .. d.right .. "," .. d.top) or "nil"
+    end)
+    try("XScale/YScale", function() return tostring(img.XScale) .. " " .. tostring(img.YScale) end)
+    local w, h = img.Width, img.Height
+    local maxv = -1e9
+    local samples = {{0.5, 0.5}, {0.1, 0.1}, {0.9, 0.9}, {0.25, 0.75}, {0.75, 0.25}}
+    for _, s in ipairs(samples) do
+        local x, y = math.floor(s[1] * (w - 1)), math.floor(s[2] * (h - 1))
+        try(string.format("pixel %d,%d", x, y), function() return fmtpx(px(img, x, y)) end)
+    end
+    try("max R/G/B (sparse scan)", function()
+        local stepx, stepy = math.max(1, math.floor(w / 64)), math.max(1, math.floor(h / 64))
+        local mn = 1e9
+        for y = 0, h - 1, stepy do
+            for x = 0, w - 1, stepx do
+                local p = px(img, x, y)
+                maxv = math.max(maxv, p.R, p.G, p.B)
+                mn = math.min(mn, p.R, p.G, p.B)
+            end
+        end
+        return string.format("min=%.5f max=%.5f (max>1 or min<0 => scene-linear / log-ish, not clamped display)", mn, maxv)
+    end)
+    log("metadata:")
+    try("Metadata", function()
+        if img.Metadata then dump(img.Metadata, "  ") return "dumped above" end
+        return "nil"
+    end)
+
+    -- 5. Clip write/read
+    log("--- 5. Clip() write / read")
+    local test = img
+    try("make test copy (pixel 0,0 R=5.0)", function()
+        test = img:Copy()
+        local p = px(test, 0, 0)
+        p.R = 5.0; p.G = -0.25; p.B = 0.123456
+        test:SetPixel(0, 0, p)
+        return fmtpx(px(test, 0, 0))
+    end)
+    try("Clip methods", function()
+        local c = Clip(dir .. SEP .. "probe_m.exr", true)
+        local mt = getmetatable(c)
+        local names = {}
+        local function grab(t) if type(t) == "table" then for k in pairs(t) do names[#names + 1] = tostring(k) end end end
+        grab(mt); if mt then grab(mt.__index) end
+        table.sort(names)
+        return type(c) .. " : " .. table.concat(names, " ")
+    end)
+    local function filesize(path)
+        local f = io.open(path, "rb")
+        if not f then return nil end
+        local s = f:seek("end"); f:close(); return s
+    end
+    local fwd = dir:gsub("\\", "/")
+    local variants = {
+        {"exr backslash t=0",      dir .. SEP .. "v1.exr", 0},
+        {"exr forward-slash t=0",  fwd .. "/v2.exr", 0},
+        {"exr t=req.Time",         dir .. SEP .. "v3.exr", req.Time},
+        {"exr Temp: pathmap",      "Temp:\\comfybridge_probe\\v4.exr", 0},
+        {"exr numbered v5.0000",   dir .. SEP .. "v5.0000.exr", 0},
+        {"jpg (like Rembg)",       dir .. SEP .. "v6.jpg", req.Time},
+        {"png",                    dir .. SEP .. "v7.png", 0},
+    }
+    for _, v in ipairs(variants) do
+        local label, path, t = v[1], v[2], v[3]
+        try("write " .. label, function()
+            local c = Clip(path, true)
+            local r = c:PutFrame(t, test)
+            local extra = ""
+            for _, m in ipairs({"Close", "Finish", "Flush", "End"}) do
+                if c[m] then local ok = pcall(function() c[m](c) end); extra = extra .. " " .. m .. "=" .. tostring(ok) end
+            end
+            c = nil
+            collectgarbage(); collectgarbage()
+            local real = self.Comp and self.Comp:MapPath(path) or path
+            local s = filesize(path) or filesize(real)
+            return "PutFrame->" .. tostring(r) .. extra .. "  file: " .. (s and (s .. " bytes") or "NOT written") .. "  (" .. tostring(real) .. ")"
+        end)
+    end
+    try("files in temp dir", function() return sh('dir /b "' .. dir .. '"'):gsub("\n", " ") end)
+    -- read back whatever got written, plus a reference EXR made by the helper side if present
+    for _, name in ipairs({"v1.exr", "v2.exr", "v3.exr", "v4.exr", "v5.0000.exr", "v6.jpg", "v7.png", "ref.exr"}) do
+        local path = dir .. SEP .. name
+        if filesize(path) then
+            try("read " .. name, function()
+                local c = Clip(path, false)
+                local r = c:GetFrame(0)
+                if not r then return "GetFrame returned nil" end
+                return r.Width .. "x" .. r.Height .. "  px(0,0) " .. fmtpx(px(r, 0, 0))
+            end)
+        end
+    end
+
+    -- 6. Fallback without Clip: raw float dump with LuaJIT ffi, timing for a full frame
+    log("--- 6. Raw float I/O with ffi")
+    try("dump RGBA float32 (GetPixel loop)", function()
+        local ffi = require("ffi")
+        local W, H = img.Width, img.Height
+        local buf = ffi.new("float[?]", W * H * 4)
+        local p = Pixel()
+        local t0 = os.clock()
+        local i = 0
+        for y = 0, H - 1 do
+            for x = 0, W - 1 do
+                img:GetPixel(x, y, p)
+                buf[i] = p.R; buf[i + 1] = p.G; buf[i + 2] = p.B; buf[i + 3] = p.A
+                i = i + 4
+            end
+        end
+        local t1 = os.clock()
+        local f = io.open(dir .. SEP .. "raw.f32", "wb")
+        f:write(ffi.string(buf, W * H * 16)); f:close()
+        return string.format("%dx%d read %.2fs, write %.2fs", W, H, t1 - t0, os.clock() - t1)
+    end)
+    try("load RGBA float32 (SetPixel loop)", function()
+        local ffi = require("ffi")
+        local W, H = img.Width, img.Height
+        local f = io.open(dir .. SEP .. "raw.f32", "rb")
+        local s = f:read("*a"); f:close()
+        local t0 = os.clock()
+        local buf = ffi.cast("const float*", s)
+        local out = Image({IMG_Like = img})
+        local p = Pixel()
+        local i = 0
+        for y = 0, H - 1 do
+            for x = 0, W - 1 do
+                p.R = buf[i]; p.G = buf[i + 1]; p.B = buf[i + 2]; p.A = buf[i + 3]
+                out:SetPixel(x, y, p)
+                i = i + 4
+            end
+        end
+        local q = px(out, 959, 539)
+        return string.format("%.2fs  px(959,539) %s", os.clock() - t0, fmtpx(q))
+    end)
+
+    -- 7. Temporal access: can one Process() call pull other frames of the input?
+    log("--- 7. Temporal access")
+    for _, dt in ipairs({-1, 1, 10}) do
+        try("GetSource(t" .. (dt > 0 and "+" or "") .. dt .. ")", function()
+            local o = InImage:GetSource(req.Time + dt, req:GetFlags())
+            if not o then return "nil" end
+            return o.Width .. "x" .. o.Height .. "  px(959,539) " .. fmtpx(px(o, 959, 539))
+        end)
+    end
+
+    -- detached launch marker
+    try("detached marker exists", function()
+        local f = io.open(marker, "r")
+        if f then f:close() return "yes" end
+        return "not yet (check " .. marker .. ")"
+    end)
+
+    local lf = io.open(dir .. SEP .. "probe_fuse.log", "w")
+    if lf then lf:write(table.concat(LOG, "\n"), "\n"); lf:close() end
+    log("log written to", dir .. SEP .. "probe_fuse.log")
+end
+
+-- Runs once while "run probe" is ticked; untick (and render a frame) to allow another run.
+-- No NotifyChanged: it can run in a different Lua state than Process, so a flag set there is not seen here.
+local done = false
+
+-- Trace file that does not depend on the Console: %USERPROFILE%\comfybridge_probe_trace.txt
+local function trace(msg)
+    pcall(function()
+        local f = io.open((os.getenv("USERPROFILE") or os.getenv("HOME") or ".") .. package.config:sub(1, 1) .. "comfybridge_probe_trace.txt", "a")
+        if f then f:write(os.date("%H:%M:%S "), msg, "\n"); f:close() end
+    end)
+end
+trace("fuse file loaded")
+
+local said = false
+
+function Process(req)
+    local img = InImage:GetValue(req)
+    local on = InRun:GetValue(req).Value == 1
+    if not said then
+        said = true
+        print("[CB probe] Process called, run probe = " .. tostring(on) .. ", TEMP = " .. tostring(os.getenv("TEMP")))
+    end
+    trace("Process t=" .. tostring(req.Time) .. " on=" .. tostring(on) .. " done=" .. tostring(done) .. " precalc=" .. tostring(req:IsPreCalc()))
+    if not on then done = false end
+    if on and not done and not req:IsPreCalc() then
+        done = true
+        print("[CB probe] starting")
+        local ok, err = pcall(probe, img, req)
+        if not ok then print("[CB probe] FAILED: " .. tostring(err)) end
+    end
+    OutImage:Set(req, img)
+end

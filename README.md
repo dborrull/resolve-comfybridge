@@ -1,0 +1,65 @@
+# ComfyBridge for DaVinci Resolve / Fusion (prototype v0.1.0)
+
+Run ComfyUI workflows (local ComfyUI or Comfy Cloud) on the image in a Fusion comp and get the result out of the
+node, with the colour round-trip handled. It's the Resolve port of
+[ComfyBridge for Nuke](https://github.com/dborrull/nuke-comfybridge), and it works in **Resolve Free and Studio**.
+
+Status: **prototype.** Tested in Resolve Free 20.3 on Windows with local ComfyUI 0.38.2 and Comfy Cloud, using depth,
+Relight and a colour round-trip test. See [FEASIBILITY.md](FEASIBILITY.md) for what was measured in Resolve, and
+[CHANGELOG.md](CHANGELOG.md).
+
+## Requirements
+
+- DaVinci Resolve (Free or Studio). Tested on Windows.
+- Python 3 with `numpy` and `Pillow` (`pip install numpy pillow`). It runs outside Resolve, so Resolve's own Python
+  settings don't matter.
+- ComfyUI with the ComfyBridge nodes (*Save EXR (ComfyBridge)*, *Export to ComfyBridge*) from
+  [ComfyBridge for Nuke](https://github.com/dborrull/nuke-comfybridge), or a Comfy Cloud API key.
+
+## How it works
+
+- `resolve/ComfyBridge.fuse`: the node (Lua). Resolve Free has no Python scripting since 21.1, and Clip() can't write
+  files there. So the node dumps the frames itself as raw float (`.cbf`, through LuaJIT ffi) and launches the helper.
+- `resolve/ComfyBridge/cb_helper.py`: an external helper, run with the system Python (numpy + Pillow). It does the
+  colour conversion, upload, run and download, then writes `result.####.cbf` (read by the node) plus
+  `result.####.exr` (scene values, with the ComfyUI metadata in the header) for a Loader.
+- `resolve/ComfyBridge/comfybridge/`: copied from the Nuke repo at `6ee60b5` (client, workflows, sequence…).
+  Keep the two in sync by hand.
+- Workflow library: the Nuke one (`~/.nuke/comfy_bridge_workflows`), or `COMFY_BRIDGE_WORKFLOWS`, or
+  `Documents/ComfyBridge/workflows`. Export to ComfyBridge in ComfyUI works for both.
+- Results go to `Documents/ComfyBridge/resolve/<node id>/v001, v002…` (override: `COMFY_BRIDGE_RESOLVE_OUT`).
+
+## Colour
+
+The node reads the image's own metadata (Resolve tags it):
+
+- `GammaSpace.Gamma` = 2.4 / 2.2: the project isn't colour managed and the image is display-referred. It's sent as
+  it is and comes back as it is.
+- `Gamma` = 1 (RCM / ACES): scene-linear in the timeline gamut. On the way out: exposure, gamut to Rec.709, then
+  *send as* (default Rec.709 g2.4, like the Managed viewer; *BT.709 scene* sends the source code values). On the
+  way back, the exact inverse.
+- Data results (depth, mattes) come back raw. `out_colorspace: acescg` results are converted ACEScg → timeline gamut.
+
+## Install
+
+```bash
+python tools/install.py --apply
+```
+
+This copies the files into `%APPDATA%\Blackmagic Design\DaVinci Resolve\Support\Fusion\Fuses` and writes the Python
+it runs with to `ComfyBridge/python.txt`. Restart Resolve after every change to the .fuse; Inspector › Reload is not
+reliable.
+
+## Use
+
+1. Fusion page › Shift+Space › **ComfyBridge**, after a MediaIn. View it.
+2. *server*: empty means local `127.0.0.1:8188`, `cloud` means Comfy Cloud. **test connection** checks it.
+3. Pick a **workflow**, then **load workflow**. Its knobs appear in the **Params** tab.
+4. Set the frame range (*current frame only* / *use comp range*), then **Send to ComfyUI**. Keep the node in a
+   viewer, because the node can only read frames while it renders. A *ComfyBridge* console window shows the progress.
+5. **load result**: the node outputs the result (*show* › *input* to compare).
+
+## Not yet (Nuke features to port)
+
+Mask input and inpaint comp, extra inputs (aux / layers), model download, reload parameters from a result,
+chunk retry, the cancel button (close the console window or press Ctrl+C there), and Mac / Linux testing.

@@ -1,0 +1,874 @@
+--[[
+ComfyBridge for DaVinci Resolve / Fusion - by David Borrull
+MIT License - Copyright (c) 2026 David Borrull. See LICENSE.
+
+Runs ComfyUI workflows (local or Comfy Cloud) on the image coming into this node and
+outputs the result, with the colour round-trip handled. Works in Resolve Free and Studio:
+no Resolve scripting API is used. The node writes the frames itself (raw float, LuaJIT ffi)
+and launches the external helper (Fuses/ComfyBridge/cb_helper.py, system Python) that talks
+to ComfyUI and writes the result back.
+
+Workflow library: the same as the Nuke version (~/.nuke/comfy_bridge_workflows, or
+COMFY_BRIDGE_WORKFLOWS, or Documents/ComfyBridge/workflows), so ComfyUI's
+"Export to ComfyBridge" works for both.
+]]
+
+local VERSION = "0.1.0"
+
+FuRegisterClass("ComfyBridge", CT_Tool, {
+    REGS_Name = "ComfyBridge",
+    REGS_Category = "ComfyBridge",
+    REGS_OpIconString = "CBr",
+    REGS_OpDescription = "Run ComfyUI workflows on the image (local ComfyUI or Comfy Cloud)",
+    REGS_URL = "https://github.com/dborrull/nuke-comfybridge",
+    REG_NoMotionBlurCtrls = true,
+    REG_NoBlendCtrls = true,
+    REG_OpNoMask = true,
+    REG_NoPreCalcProcess = false,
+    REG_Fuse_NoEdit = false,
+    REG_Fuse_NoReload = false,
+    REG_Version = 1,
+})
+
+-- ---------------------------------------------------------------------------
+-- paths and small utils
+-- ---------------------------------------------------------------------------
+local SEP = package.config:sub(1, 1)
+local WIN = SEP == "\\"
+local ffi = require("ffi")
+
+local function env(name, default)
+    local v = os.getenv(name)
+    if v and v ~= "" then return v end
+    return default
+end
+
+local function helper_home()
+    local h = env("COMFY_BRIDGE_RESOLVE_HOME")
+    if h then return h end
+    if WIN then
+        return env("APPDATA", "") .. "\\Blackmagic Design\\DaVinci Resolve\\Support\\Fusion\\Fuses\\ComfyBridge"
+    end
+    return env("HOME", "") .. "/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Fuses/ComfyBridge"
+end
+
+local function exists(path)
+    local f = io.open(path, "rb")
+    if f then f:close() return true end
+    return false
+end
+
+local function read_file(path)
+    local f = io.open(path, "rb")
+    if not f then return nil end
+    local s = f:read("*a")
+    f:close()
+    return s
+end
+
+local function write_file(path, text)
+    local f = io.open(path, "wb")
+    if not f then return false end
+    f:write(text)
+    f:close()
+    return true
+end
+
+local function python()
+    local p = read_file(helper_home() .. SEP .. "python.txt")
+    if p then p = p:match("^%s*(.-)%s*$") end
+    if p and p ~= "" then return p end
+    return WIN and "python" or "python3"
+end
+
+local function tmpdir()
+    local d = env("TEMP", env("TMPDIR", "/tmp")) .. SEP .. "comfybridge_resolve"
+    if WIN then os.execute('if not exist "' .. d .. '" mkdir "' .. d .. '"')
+    else os.execute('mkdir -p "' .. d .. '"') end
+    return d
+end
+
+local function out_base()
+    return env("COMFY_BRIDGE_RESOLVE_OUT",
+        env("USERPROFILE", env("HOME", ".")) .. SEP .. "Documents" .. SEP .. "ComfyBridge" .. SEP .. "resolve")
+end
+
+local function mkdirs(d)
+    if WIN then os.execute('if not exist "' .. d .. '" mkdir "' .. d .. '"')
+    else os.execute('mkdir -p "' .. d .. '"') end
+end
+
+-- Windows: run a command line with no console window and wait for it (io.popen flashes one).
+-- Returns true when it ran, nil to fall back to io.popen.
+local win_api
+local function run_hidden(cmdline, timeout_ms)
+    if not WIN then return nil end
+    if win_api == nil then
+        pcall(ffi.cdef, [[
+            typedef struct { uint32_t cb; void *r1, *desk, *title; uint32_t x, y, w, h, cx, cy, fill, flags;
+                             uint16_t show, r2; void *r3, *hin, *hout, *herr; } CB_STARTUPINFOA;
+            typedef struct { void *hProcess, *hThread; uint32_t pid, tid; } CB_PROCINFO;
+        ]])
+        pcall(ffi.cdef, [[
+            int CreateProcessA(const char*, char*, void*, void*, int, uint32_t, void*, const char*, void*, void*);
+            uint32_t WaitForSingleObject(void*, uint32_t);
+            int TerminateProcess(void*, unsigned int);
+            int CloseHandle(void*);
+        ]])
+        local ok = pcall(function() return ffi.C.CreateProcessA end)
+        win_api = ok and ffi.C or false
+    end
+    if not win_api then return nil end
+    local si = ffi.new("CB_STARTUPINFOA")
+    si.cb = ffi.sizeof(si)
+    local pi = ffi.new("CB_PROCINFO")
+    local buf = ffi.new("char[?]", #cmdline + 1, cmdline)
+    if win_api.CreateProcessA(nil, buf, nil, nil, 0, 0x08000000, nil, nil, si, pi) == 0 then return nil end
+    if win_api.WaitForSingleObject(pi.hProcess, timeout_ms or 180000) ~= 0 then
+        win_api.TerminateProcess(pi.hProcess, 1)
+    end
+    win_api.CloseHandle(pi.hThread)
+    win_api.CloseHandle(pi.hProcess)
+    return true
+end
+
+-- run the helper and wait (index / describe / test); returns (lines or nil, error text)
+local function helper_sync(args)
+    local stem = tmpdir() .. SEP .. "h_" .. tostring(os.time()) .. "_" .. tostring(math.random(100000))
+    local out, log = stem .. ".txt", stem .. ".log"
+    local cmd = '"' .. python() .. '" "' .. helper_home() .. SEP .. 'cb_helper.py" ' .. args .. ' --out "' .. out .. '"'
+    local console = ""
+    if run_hidden('cmd.exe /d /s /c "' .. cmd .. ' > "' .. log .. '" 2>&1"') then
+        console = read_file(log) or ""
+        os.remove(log)
+    else
+        if WIN then cmd = '"' .. cmd .. ' 2>&1"' else cmd = cmd .. " 2>&1" end   -- cmd /c strips the outer pair
+        local h = io.popen(cmd)
+        console = h and h:read("*a") or ""
+        if h then h:close() end
+    end
+    local text = read_file(out)
+    os.remove(out)
+    if not text then
+        return nil, "the helper did not answer. Python: " .. python() .. "\n" .. console
+    end
+    return text, nil
+end
+
+local function unescape(s)
+    return (s:gsub("\\(.)", function(c)
+        if c == "n" then return "\n" elseif c == "t" then return "\t" end
+        return c
+    end))
+end
+
+local function split_tab(line)
+    local out = {}
+    for field in (line .. "\t"):gmatch("([^\t]*)\t") do out[#out + 1] = unescape(field) end
+    return out
+end
+
+local function parse_lines(text)
+    local rows = {}
+    for line in (text or ""):gmatch("([^\n]*)\n") do
+        if line ~= "" then rows[#rows + 1] = split_tab(line) end
+    end
+    return rows
+end
+
+local function split_opts(s)
+    local out = {}
+    for o in (s .. "\31"):gmatch("([^\31]*)\31") do out[#out + 1] = o end
+    return out
+end
+
+-- minimal JSON encoder (job.json)
+local function json(v, indent)
+    local t = type(v)
+    if t == "nil" then return "null"
+    elseif t == "boolean" then return v and "true" or "false"
+    elseif t == "number" then
+        if v ~= v or v == math.huge or v == -math.huge then return "0" end
+        if v == math.floor(v) and math.abs(v) < 1e15 then return string.format("%d", v) end
+        return string.format("%.17g", v)
+    elseif t == "string" then
+        return '"' .. v:gsub('[%c"\\]', function(c)
+            local m = {['"'] = '\\"', ['\\'] = '\\\\', ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t'}
+            return m[c] or string.format("\\u%04x", c:byte())
+        end) .. '"'
+    elseif t == "table" then
+        if v.__array or #v > 0 then
+            local parts = {}
+            for i = 1, #v do parts[#parts + 1] = json(v[i]) end
+            return "[" .. table.concat(parts, ",") .. "]"
+        end
+        local parts = {}
+        for k, val in pairs(v) do
+            if k ~= "__array" then parts[#parts + 1] = json(tostring(k)) .. ":" .. json(val) end
+        end
+        table.sort(parts)
+        return "{" .. table.concat(parts, ",") .. "}"
+    end
+    return "null"
+end
+
+-- ---------------------------------------------------------------------------
+-- raw float frames (.cbf): "CBF1", int32 w, h, c, float32 RGBA, rows bottom to top
+-- ---------------------------------------------------------------------------
+local function dump_cbf(img, path)
+    local W, H = img.Width, img.Height
+    local buf = ffi.new("float[?]", W * H * 4)
+    local p = Pixel()
+    local i = 0
+    for y = 0, H - 1 do
+        for x = 0, W - 1 do
+            img:GetPixel(x, y, p)
+            buf[i] = p.R; buf[i + 1] = p.G; buf[i + 2] = p.B; buf[i + 3] = p.A
+            i = i + 4
+        end
+    end
+    local head = ffi.new("int32_t[3]", W, H, 4)
+    local f = io.open(path .. ".part", "wb")
+    if not f then error("cannot write " .. path) end
+    f:write("CBF1", ffi.string(head, 12), ffi.string(buf, W * H * 16))
+    f:close()
+    os.remove(path)
+    os.rename(path .. ".part", path)
+end
+
+local function cbf_size(path)
+    local f = io.open(path, "rb")
+    if not f then return nil end
+    local head = f:read(16)
+    f:close()
+    if not head or #head < 16 or head:sub(1, 4) ~= "CBF1" then return nil end
+    local v = ffi.cast("const int32_t*", ffi.cast("const char*", head) + 4)
+    return v[0], v[1], v[2]
+end
+
+local function load_cbf(path, like, nodata)
+    local s = read_file(path)
+    if not s or #s < 16 or s:sub(1, 4) ~= "CBF1" then return nil end
+    local hv = ffi.cast("const int32_t*", ffi.cast("const char*", s) + 4)
+    local W, H, C = hv[0], hv[1], hv[2]
+    if #s < 16 + W * H * C * 4 then return nil end
+    local out = Image({IMG_Like = like, IMG_Width = W, IMG_Height = H,
+                       IMG_Depth = IMDP_128bitFloat, IMG_NoData = nodata or false})
+    if nodata then return out end
+    local buf = ffi.cast("const float*", ffi.cast("const char*", s) + 16)
+    local p = Pixel()
+    local i = 0
+    for y = 0, H - 1 do
+        for x = 0, W - 1 do
+            p.R = buf[i]; p.G = buf[i + 1]; p.B = buf[i + 2]; p.A = buf[i + 3]
+            out:SetPixel(x, y, p)
+            i = i + C
+        end
+    end
+    return out
+end
+
+-- ---------------------------------------------------------------------------
+-- controls
+-- ---------------------------------------------------------------------------
+local N_NUM, N_TEXT, N_COMBO, N_BOOL = 10, 4, 6, 4
+local InNum, InText, InCombo, InBool = {}, {}, {}, {}
+-- each choice is a text field (always shows its value) plus a dropdown under it to pick from:
+-- a dropdown's list can be refilled after Create, but its closed display can't show new items
+local InPick = {}
+local pick_items = {}       -- what each picker's list holds (CC_ClearList is not reliable)
+local pick_quiet_until = 0   -- ignore picker notifications while a workflow is being loaded
+local PROJECT = {"auto (from the image)", "display-referred", "scene-linear"}
+local PROJECT_ID = {"auto", "display", "linear"}
+local SEND = {"auto", "Rec.709 gamma 2.4 (Managed viewer)", "sRGB", "gamma 2.2", "BT.709 scene (source code values)"}
+local SEND_ID = {"auto", "rec709_g24", "srgb", "g22", "bt709_scene"}
+local RESULT = {"auto (from workflow)", "color (image)", "data (depth / matte / normals)"}
+local RESULT_ID = {"auto", "color", "data"}
+local MATCH = {"auto (from workflow)", "on", "off"}
+local MATCH_ID = {"auto", "on", "off"}
+
+local function index_file() return tmpdir() .. SEP .. "library_index.txt" end
+
+local function read_index(refresh)
+    local text = (not refresh) and read_file(index_file()) or nil
+    if not text then
+        local t, err = helper_sync("index")
+        if not t then print("[ComfyBridge] " .. err) return {}, nil end
+        write_file(index_file(), t)
+        text = t
+    end
+    local wfs, dir = {}, nil
+    for _, r in ipairs(parse_lines(text)) do
+        if r[1] == "wf" then wfs[#wfs + 1] = {file = r[2], name = r[3], kind = r[4], desc = r[5]}
+        elseif r[1] == "dir" then dir = r[2] end
+    end
+    return wfs, dir
+end
+
+local function combo(name, id, items, extra)
+    local attrs = {
+        LINKID_DataType = "Number", INPID_InputControl = "ComboControl",
+        INP_Default = 0, INP_Integer = true, CC_LabelPosition = "Horizontal",
+    }
+    for k, v in pairs(extra or {}) do attrs[k] = v end
+    for _, s in ipairs(items) do attrs[#attrs + 1] = {CCS_AddString = s} end
+    return self:AddInput(name, id, attrs)
+end
+
+local function button(name, id, width)
+    return self:AddInput(name, id, {
+        LINKID_DataType = "Number", INPID_InputControl = "ButtonControl",
+        INP_External = false, INP_DoNotifyChanged = true, INP_InitialNotify = false,
+        ICD_Width = width or 1.0,
+    })
+end
+
+local function label(name, id)
+    return self:AddInput(name, id, {
+        LINKID_DataType = "Text", INPID_InputControl = "LabelControl",
+        INP_External = false, INP_Passive = true, LBLC_MultiLine = true,
+    })
+end
+
+local function hidden_text(id, notify)
+    return self:AddInput(id, id, {
+        LINKID_DataType = "Text", INPID_InputControl = "TextEditControl",
+        IC_Visible = false, INP_External = false, INP_Passive = not notify,
+        INP_DoNotifyChanged = notify or false, INP_InitialNotify = notify or false,
+    })
+end
+
+local function int_slider(name, id, lo, hi, def, extra)
+    local a = {LINKID_DataType = "Number", INPID_InputControl = "SliderControl",
+               INP_Integer = true, INP_MinScale = lo, INP_MaxScale = hi, INP_Default = def}
+    for k, v in pairs(extra or {}) do a[k] = v end
+    return self:AddInput(name, id, a)
+end
+
+-- green-on-black monospace block for the status label
+function terminal_html(text)
+    local t = tostring(text or ""):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")
+    t = t:gsub("\n", "<br>&gt; ")
+    return '<table width="100%" cellpadding="6" bgcolor="#0b0f0b"><tr><td>'
+        .. '<font face="Consolas, Courier New, monospace" color="#39ff6a">&gt; ' .. t .. '</font></td></tr></table>'
+end
+
+function Create()
+    -- first page before the ports, so Fusion adds no empty "Controls" page;
+    -- image ports next, so the node is usable even if a later control fails
+    self:AddControlPage("Comfy")
+    InImage = self:AddInput("Input", "Input", {LINKID_DataType = "Image", LINK_Main = 1})
+    OutImage = self:AddOutput("Output", "Output", {LINKID_DataType = "Image", LINK_Main = 1})
+
+    InServer = self:AddInput("server (empty = local, or 'cloud')", "Server", {
+        LINKID_DataType = "Text", INPID_InputControl = "TextEditControl", TEC_Lines = 1,
+    })
+    InTest = button("test connection", "TestConnection", 0.5)
+    InRefreshLib = button("refresh library", "RefreshLibrary", 0.5)
+
+    local wfs = read_index(false)
+    local names = {"(choose a workflow)"}
+    for _, w in ipairs(wfs) do names[#names + 1] = w.name end
+    InWorkflow = combo("workflow", "Workflow", names)
+    InLoad = button("load workflow", "LoadWorkflow")
+    InInfo = label("(no workflow loaded)", "Info")
+
+    self:BeginControlNest("Frames", "FramesNest", true)
+    InFirst = int_slider("first frame", "First", 0, 200, 0)
+    InLast = int_slider("last frame", "Last", 0, 200, 0)
+    InUseRange = button("use comp range", "UseRange", 0.5)
+    InUseCurrent = button("current frame only", "UseCurrent", 0.5)
+    InMode = combo("mode", "Mode", {"frames (one job per frame)", "sequence (whole range in one job)"})
+    InChunk = int_slider("chunk size (0 = all)", "Chunk", 0, 50, 0)
+    InWorkSize = int_slider("working size (0 = original)", "WorkSize", 0, 2048, 0)
+    self:EndControlNest()
+
+    self:BeginControlNest("Colour", "ColourNest", false)
+    InExposure = self:AddInput("send exposure (stops)", "Exposure", {
+        LINKID_DataType = "Number", INPID_InputControl = "SliderControl",
+        INP_MinScale = -4, INP_MaxScale = 4, INP_Default = 0,
+    })
+    InProject = combo("plate is", "Project", PROJECT)
+    InSendAs = combo("send as", "SendAs", SEND)
+    InResult = combo("result", "ResultType", RESULT)
+    InMatch = combo("match input format", "MatchFormat", MATCH)
+    self:EndControlNest()
+
+    InSend = button("Send to ComfyUI", "Send")
+    InRefresh = button("load result", "LoadResult", 0.5)
+    InOpen = button("open folder", "OpenFolder", 0.5)
+    InShow = combo("show", "Show", {"result", "input (plate)"})
+    -- status as a terminal: a label with HTML (text fields have no colours)
+    InStatus = self:AddInput(terminal_html("idle"), "StatusTerm", {
+        LINKID_DataType = "Text", INPID_InputControl = "LabelControl",
+        INP_External = false, INP_Passive = true, LBLC_MultiLine = true, IC_NoLabel = true,
+    })
+
+    self:AddControlPage("Params")
+    InParamInfo = label("Load a workflow: its parameters show up here.", "ParamInfo")
+    for i = 1, N_TEXT do
+        InText[i] = self:AddInput("text " .. i, "PText" .. i, {
+            LINKID_DataType = "Text", INPID_InputControl = "TextEditControl",
+            TEC_Lines = 3, IC_Visible = false,
+        })
+    end
+    for i = 1, N_NUM do
+        InNum[i] = self:AddInput("number " .. i, "PNum" .. i, {
+            LINKID_DataType = "Number", INPID_InputControl = "SliderControl",
+            INP_MinScale = 0, INP_MaxScale = 1, INP_Default = 0, IC_Visible = false,
+            -- Fusion clamps numbers to +-1e6 by default: seeds are larger
+            INP_MinAllowed = -1e15, INP_MaxAllowed = 1e15,
+        })
+    end
+    for i = 1, N_COMBO do
+        InCombo[i] = self:AddInput("choice " .. i, "PChoice" .. i, {
+            LINKID_DataType = "Text", INPID_InputControl = "TextEditControl",
+            TEC_Lines = 1, IC_Visible = false,
+        })
+        InPick[i] = combo("pick", "PPick" .. i, {},   -- empty: an item added here can't be removed later
+                          {IC_Visible = false, INP_External = false, INP_DoNotifyChanged = true,
+                           INP_InitialNotify = false})
+    end
+    for i = 1, N_BOOL do
+        InBool[i] = self:AddInput("switch " .. i, "PBool" .. i, {
+            LINKID_DataType = "Number", INPID_InputControl = "CheckboxControl",
+            INP_Integer = true, INP_Default = 0, IC_Visible = false,
+        })
+    end
+
+    -- Process may run in another Lua state that only gets the globals: publish the pool there
+    for i = 1, N_TEXT do _G["InPText" .. i] = InText[i] end
+    for i = 1, N_NUM do _G["InPNum" .. i] = InNum[i] end
+    for i = 1, N_COMBO do _G["InPCombo" .. i] = InCombo[i] end
+    for i = 1, N_BOOL do _G["InPBool" .. i] = InBool[i] end
+
+    -- state kept in the comp
+    InDescribe = hidden_text("Describe", true)   -- helper's description of the loaded workflow
+    InJobDir = hidden_text("JobDir", false)
+    InParams = hidden_text("Params", false)      -- knob values as JSON, written on Send (UI side)
+    InNodeId = hidden_text("NodeId", false)
+    InSendToken = self:AddInput("SendToken", "SendToken", {
+        LINKID_DataType = "Number", INPID_InputControl = "SliderControl",
+        IC_Visible = false, INP_External = false, INP_Default = 0,
+    })
+    InResultToken = self:AddInput("ResultToken", "ResultToken", {
+        LINKID_DataType = "Number", INPID_InputControl = "SliderControl",
+        IC_Visible = false, INP_External = false, INP_Default = 0,
+    })
+end
+
+-- ---------------------------------------------------------------------------
+-- UI helpers (NotifyChanged side)
+-- ---------------------------------------------------------------------------
+local function set_label(inp, text)
+    inp:SetAttrs({LINKS_Name = text})
+end
+
+-- a value (not a label name) so the Inspector repaints it
+local function set_status(text)
+    InStatus:SetAttrs({LINKS_Name = terminal_html(text)})
+    -- a label only repaints when the Inspector re-lays out: hide and show it
+    InStatus:SetAttrs({IC_Visible = false})
+    InStatus:SetAttrs({IC_Visible = true})
+end
+
+local function comp_range()
+    -- the CurrentTime property follows the playhead; the attribute can stay at 0
+    local okc, cur = pcall(function() return self.Comp.CurrentTime end)
+    if not okc or type(cur) ~= "number" then cur = nil end
+    local ok, a = pcall(function() return self.Comp:GetAttrs() end)
+    if ok and a then
+        return a.COMPN_RenderStart or a.COMPN_GlobalStart or 0, a.COMPN_RenderEnd or a.COMPN_GlobalEnd or 0,
+               math.floor((cur or a.COMPN_CurrentTime or 0) + 0.5)
+    end
+    return 0, 0, math.floor((cur or 0) + 0.5)
+end
+
+local function describe_rows(text)
+    local meta, slots = {warn = {}}, {}
+    for _, r in ipairs(parse_lines(text)) do
+        if r[1] == "meta" then
+            if r[2] == "warn" then meta.warn[#meta.warn + 1] = r[3] else meta[r[2]] = r[3] end
+        elseif r[1] == "slot" then
+            slots[#slots + 1] = r
+        end
+    end
+    return meta, slots
+end
+
+-- labels / visibility / ranges / combo lists from the description (no values changed)
+local function apply_describe(text)
+    for i = 1, N_NUM do InNum[i]:SetAttrs({IC_Visible = false}) end
+    for i = 1, N_TEXT do InText[i]:SetAttrs({IC_Visible = false}) end
+    for i = 1, N_COMBO do
+        InCombo[i]:SetAttrs({IC_Visible = false})
+        InPick[i]:SetAttrs({IC_Visible = false})
+    end
+    for i = 1, N_BOOL do InBool[i]:SetAttrs({IC_Visible = false}) end
+    if not text or text == "" then
+        set_label(InInfo, "(no workflow loaded)")
+        set_label(InParamInfo, "Load a workflow: its parameters show up here.")
+        return
+    end
+    local meta, slots = describe_rows(text)
+    local info = (meta.name or "?") .. "  [" .. (meta.output or "data") .. ", sequence: " .. (meta.sequence or "no") .. "]"
+    if #meta.warn > 0 then info = info .. "\n! " .. table.concat(meta.warn, "\n! ") end
+    set_label(InInfo, info)
+    set_label(InParamInfo, (meta.desc and meta.desc ~= "") and meta.desc or (meta.name or ""))
+    for _, r in ipairs(slots) do
+        local kind, i, lbl = r[2], tonumber(r[3]), r[5]
+        if kind == "num" and InNum[i] then
+            InNum[i]:SetAttrs({LINKS_Name = lbl, IC_Visible = true,
+                               INP_MinScale = tonumber(r[7]) or 0, INP_MaxScale = tonumber(r[8]) or 1})
+        elseif kind == "text" and InText[i] then
+            InText[i]:SetAttrs({LINKS_Name = lbl, IC_Visible = true})
+        elseif kind == "bool" and InBool[i] then
+            InBool[i]:SetAttrs({LINKS_Name = lbl, IC_Visible = true})
+        elseif kind == "combo" and InCombo[i] then
+            InCombo[i]:SetAttrs({LINKS_Name = lbl, IC_Visible = true})
+            -- one SetAttrs per item: a list of {CCS_AddString} in one call is ignored
+            local c, opts = InPick[i], split_opts(r[7] or "")
+            if table.concat(pick_items[i] or {}, "") ~= table.concat(opts, "") then
+                c:SetAttrs({CC_ClearList = true})
+                for _, o in ipairs(opts) do c:SetAttrs({CCS_AddString = o}) end
+                pick_items[i] = opts
+            end
+            c:SetAttrs({LINKS_Name = "  pick", IC_Visible = true})
+        end
+    end
+end
+
+-- default values of the workflow (only on "load workflow", never on comp load)
+local function apply_defaults(text)
+    local meta, slots = describe_rows(text)
+    for _, r in ipairs(slots) do
+        local kind, i = r[2], tonumber(r[3])
+        if kind == "num" and InNum[i] then InNum[i]:SetSource(Number(tonumber(r[6]) or 0), 0, 0)
+        elseif kind == "text" and InText[i] then InText[i]:SetSource(Text(r[6] or ""), 0, 0)
+        elseif kind == "bool" and InBool[i] then InBool[i]:SetSource(Number(tonumber(r[6]) or 0), 0, 0)
+        elseif kind == "combo" and InCombo[i] then
+            local opts = split_opts(r[7] or "")
+            InCombo[i]:SetSource(Text(opts[(tonumber(r[6]) or 0) + 1] or opts[1] or ""), 0, 0)
+        end
+    end
+    InMode:SetSource(Number(meta.mode == "sequence" and 1 or 0), 0, 0)
+    local ws = tonumber(meta.work_size) or 0
+    if ws > 0 then InWorkSize:SetSource(Number(ws), 0, 0) end
+    if meta.send_exposure == "0" then InExposure:SetSource(Number(0), 0, 0) end
+end
+
+local function next_version_dir()
+    local id = InNodeId:GetSource(0).Value
+    if not id or id == "" then
+        id = string.format("%s_%d%03d", self.Name or "ComfyBridge", os.time(), math.random(999))
+        InNodeId:SetSource(Text(id), 0, 0)
+    end
+    local base = out_base() .. SEP .. id
+    mkdirs(base)
+    local n = 0
+    local h = io.popen(WIN and ('dir /b /ad "' .. base .. '" 2>nul') or ('ls "' .. base .. '" 2>/dev/null'))
+    if h then
+        for line in h:lines() do
+            local v = tonumber(line:match("^v(%d+)$") or "")
+            if v and v > n then n = v end
+        end
+        h:close()
+    end
+    return base .. SEP .. string.format("v%03d", n + 1)
+end
+
+local function read_status(jobdir)
+    if not jobdir or jobdir == "" then return "idle" end
+    local s = read_file(jobdir .. SEP .. "status.txt")
+    if not s then
+        if exists(jobdir .. SEP .. "job.json") then return "starting (see the ComfyBridge window)" end
+        return "waiting: view this node so it can send the frames"
+    end
+    local r = split_tab((s:gsub("\n.*", "")))
+    return (r[1] or "?") .. ": " .. (r[2] or "")
+end
+
+local POOL_NAME = {num = "InPNum", text = "InPText", combo = "InPCombo", bool = "InPBool"}
+local POOL = {num = InNum, text = InText, combo = InCombo, bool = InBool}
+local function pool_input(kind, i)
+    return (POOL[kind] and POOL[kind][i]) or (POOL_NAME[kind] and _G[POOL_NAME[kind] .. tostring(i)])
+end
+
+-- typed choice -> option: its number, the exact name, or a unique part of it (any case)
+function match_option(opts, typed)
+    if not typed then return nil end
+    local t = typed:gsub("^%s+", ""):gsub("%s+$", "")
+    if t == "" then return nil end
+    local n = tonumber(t)
+    if n and opts[n] and n == math.floor(n) then return opts[n] end
+    local low = t:lower()
+    for _, o in ipairs(opts) do if o:lower() == low then return o end end
+    local hit
+    for _, o in ipairs(opts) do
+        if o:lower():find(low, 1, true) then
+            if hit then return nil end
+            hit = o
+        end
+    end
+    return hit
+end
+
+local function value_of(inp, req, time)
+    if not inp then return nil end
+    local ok, v = pcall(function()
+        if req then return inp:GetValue(req) end
+        return inp:GetSource(time or 0)
+    end)
+    if ok and v then return v.Value end
+    return nil
+end
+
+-- knob values from the Parameters page; a control that can't be read keeps the workflow default
+local function param_values(req, describe, time)
+    local _, slots = describe_rows(describe)
+    local out, bad = {}, {}
+    for _, r in ipairs(slots) do
+        local kind, i, knob, default = r[2], tonumber(r[3]), r[4], r[6]
+        local v
+        if kind == "num" or kind == "text" or kind == "bool" then v = value_of(pool_input(kind, i), req, time)
+        elseif kind == "combo" then
+            local opts = split_opts(r[7] or "")
+            local typed = value_of(pool_input("combo", i), req, time)
+            v = match_option(opts, typed)
+            if v == nil then
+                if typed and typed:match("%S") then bad[#bad + 1] = (r[5] or knob) .. ": '" .. typed .. "' is not an option, the default is used" end
+                v = opts[(tonumber(default) or 0) + 1] or opts[1]
+            end
+        end
+        if v == nil then
+            bad[#bad + 1] = (r[5] or knob) .. " (" .. kind .. " " .. tostring(i) .. ")"
+            if kind == "num" or kind == "bool" then v = tonumber(default) or 0 else v = default or "" end
+        end
+        if knob then out[knob] = v end
+    end
+    return out, bad
+end
+
+function OnAddToFlow()
+    local id = InNodeId:GetSource(0).Value
+    if not id or id == "" then
+        local first, last, cur = comp_range()
+        InFirst:SetSource(Number(cur), 0, 0)
+        InLast:SetSource(Number(cur), 0, 0)
+        InNodeId:SetSource(Text(string.format("%s_%d%03d", self.Name or "ComfyBridge", os.time(), math.random(999))), 0, 0)
+    end
+end
+
+-- frames of the sent range that have a result.####.cbf (no shell: io.popen flashes a window)
+local function result_frames(jobdir, time)
+    local got = {}
+    if not jobdir or jobdir == "" then return got end
+    local first = math.floor((InFirst:GetSource(time).Value or 0) + 0.5)
+    local last = math.floor((InLast:GetSource(time).Value or 0) + 0.5)
+    for f = first, math.min(last, first + 999) do
+        if exists(jobdir .. SEP .. string.format("result.%04d.cbf", f)) then got[#got + 1] = f end
+    end
+    return got
+end
+
+-- a button press can notify twice: ignore repeats within 2 s
+local last_press = {}
+local function repeated(inp)
+    local now = os.time()
+    local prev = last_press[inp]
+    last_press[inp] = now
+    return prev and now - prev < 2
+end
+
+local function pick_index(inp)
+    for i = 1, N_COMBO do if InPick[i] == inp then return i end end
+    return nil
+end
+
+function NotifyChanged(inp, param, time)
+    local pi = pick_index(inp)
+    if pi then
+        if os.time() < pick_quiet_until or not param then return end
+        local _, slots = describe_rows(InDescribe:GetSource(time).Value or "")
+        for _, r in ipairs(slots) do
+            if r[2] == "combo" and tonumber(r[3]) == pi then
+                local o = split_opts(r[7] or "")[math.floor((param.Value or 0) + 0.5) + 1]
+                if o then InCombo[pi]:SetSource(Text(o), 0, 0) end
+            end
+        end
+        return
+    end
+    if inp == InDescribe then
+        pick_quiet_until = os.time() + 2
+        if param then apply_describe(param.Value) end
+    elseif inp == InTest then
+        local text, err = helper_sync('test --server "' .. (InServer:GetSource(time).Value or "") .. '"')
+        local r = text and parse_lines(text)[1] or {"error", err}
+        set_status("connection: " .. (r[2] or "?"))
+    elseif inp == InRefreshLib then
+        local wfs, dir = read_index(true)
+        set_status(string.format("library: %d workflows in %s. Create a new node to see added ones in the list.",
+                                          #wfs, dir or "?"))
+    elseif inp == InLoad then
+        local idx = InWorkflow:GetSource(time).Value
+        local wfs = read_index(false)
+        local w = wfs[idx]   -- index 0 is "(choose a workflow)"
+        if not w then set_label(InInfo, "Choose a workflow first.") return end
+        local text, err = helper_sync('describe --workflow "' .. w.file .. '" --server "'
+                                      .. (InServer:GetSource(time).Value or "") .. '"')
+        if not text then set_label(InInfo, "error: " .. err) return end
+        local first = parse_lines(text)[1]
+        if first and first[1] == "error" then set_label(InInfo, "error: " .. (first[2] or "")) return end
+        pick_quiet_until = os.time() + 2
+        InDescribe:SetSource(Text(text), 0, 0)   -- triggers apply_describe
+        apply_describe(text)
+        apply_defaults(text)
+        set_status("workflow loaded. Check the Params tab, then Send.")
+    elseif inp == InUseRange then
+        local first, last = comp_range()
+        InFirst:SetSource(Number(first), 0, 0)
+        InLast:SetSource(Number(last), 0, 0)
+    elseif inp == InUseCurrent then
+        local cur = type(time) == "number" and math.floor(time + 0.5) or select(3, comp_range())
+        InFirst:SetSource(Number(cur), 0, 0)
+        InLast:SetSource(Number(cur), 0, 0)
+    elseif inp == InSend then
+        if repeated(InSend) then return end
+        local d = InDescribe:GetSource(time).Value
+        if not d or d == "" then set_status("load a workflow first.") return end
+        local jobdir = next_version_dir()
+        mkdirs(jobdir)
+        local params, bad = param_values(nil, d, time)
+        bad.__array = true
+        InParams:SetSource(Text(json({params = params, bad = bad})), 0, 0)
+        InJobDir:SetSource(Text(jobdir), 0, 0)
+        InSendToken:SetSource(Number(os.time()), 0, 0)
+        set_status("sending " .. jobdir:match("[^\\/]+$") ..
+                  ". Keep this node in a viewer; a ComfyBridge window shows the progress. Then press load result.")
+    elseif inp == InRefresh then
+        local jobdir = InJobDir:GetSource(time).Value
+        local msg = read_status(jobdir)
+        local got = result_frames(jobdir, time)
+        local cur = type(time) == "number" and math.floor(time + 0.5) or select(3, comp_range())
+        if #got > 0 then
+            local have = false
+            for _, f in ipairs(got) do if f == cur then have = true end end
+            msg = msg .. string.format("\nresults for frames %d-%d (%d); viewer at frame %d%s", got[1], got[#got], #got,
+                                       cur, have and "" or ": no result for this frame, the input is shown")
+            if InShow:GetSource(time).Value ~= 0 then msg = msg .. "\nshow is set to input" end
+        else
+            msg = msg .. "\nno result files yet"
+        end
+        set_status(msg)
+        InResultToken:SetSource(Number(os.time() + math.random()), 0, 0)
+    elseif inp == InOpen then
+        local jobdir = InJobDir:GetSource(time).Value
+        if jobdir and jobdir ~= "" then
+            os.execute((WIN and 'start "" explorer "' or 'open "') .. jobdir .. '"')
+        end
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- send (Process side: only Process can read the images)
+-- ---------------------------------------------------------------------------
+local function send(req, img, jobdir)
+    local first = math.floor(InFirst:GetValue(req).Value + 0.5)
+    local last = math.floor(InLast:GetValue(req).Value + 0.5)
+    if last < first then error("last frame is before first frame") end
+    if last - first + 1 > 300 then error("more than 300 frames: shorten the range") end
+    local frames = {__array = true}
+    for t = first, last do
+        local fimg = img
+        if t ~= req.Time then fimg = InImage:GetSource(t, req:GetFlags()) end
+        if not fimg then error("no input image at frame " .. t) end
+        dump_cbf(fimg, jobdir .. SEP .. string.format("plate.%04d.cbf", t))
+        frames[#frames + 1] = t
+    end
+    local md = img.Metadata or {}
+    local gamma = md.GammaSpace and md.GammaSpace.Gamma or nil
+    local describe = InDescribe:GetValue(req).Value
+    local meta = describe_rows(describe)
+    local params, bad = param_values(req, describe)
+    local snapshot = InParams:GetValue(req).Value or ""   -- values read on the UI side at Send
+    bad.__array = true
+    local settings = {
+        first = first, last = last, mode = (InMode:GetValue(req).Value == 1) and "sequence" or "frames",
+        chunk = InChunk:GetValue(req).Value, work_size = InWorkSize:GetValue(req).Value,
+        exposure = InExposure:GetValue(req).Value,
+        project = PROJECT_ID[InProject:GetValue(req).Value + 1],
+        send = SEND_ID[InSendAs:GetValue(req).Value + 1],
+        output = RESULT_ID[InResult:GetValue(req).Value + 1],
+        match_format = MATCH_ID[InMatch:GetValue(req).Value + 1],
+    }
+    local job = {
+        version = VERSION, server = InServer:GetValue(req).Value or "", workflow = meta.file,
+        frames = frames, mode = settings.mode, chunk = settings.chunk, work_size = settings.work_size,
+        gamma = gamma, colorspace = md.ColorSpace, project = settings.project, send = settings.send,
+        exposure = settings.exposure, output = settings.output, match_format = settings.match_format,
+        params = params, param_warnings = bad, params_snapshot = snapshot, node_name = self.Name,
+        comp = (function() local ok, a = pcall(function() return self.Comp:GetAttrs().COMPS_Name end)
+                return ok and a or "" end)(),
+        settings = settings, source = md.Filename,
+    }
+    write_file(jobdir .. SEP .. "job.json", json(job))
+    local cmd
+    if WIN then
+        cmd = 'start "ComfyBridge ' .. jobdir:match("[^\\/]+$") .. '" "' .. python() .. '" "'
+              .. helper_home() .. SEP .. 'cb_helper.py" run "' .. jobdir .. '"'
+    else
+        cmd = '"' .. python() .. '" "' .. helper_home() .. '/cb_helper.py" run "' .. jobdir .. '" --no-wait &'
+    end
+    os.execute(cmd)
+    print("[ComfyBridge] sent " .. #frames .. " frame(s) to the helper: " .. jobdir)
+end
+
+-- one line per render in <job>/process.log (debugging the result display)
+function trace(jobdir, req, msg)
+    local f = io.open(jobdir .. SEP .. "process.log", "ab")
+    if not f then return end
+    f:write(string.format("%s t=%s precalc=%s %s\n", os.date("%H:%M:%S"), tostring(req.Time),
+                          tostring(req:IsPreCalc()), msg))
+    f:close()
+end
+
+function Process(req)
+    local img = InImage:GetValue(req)
+    local jobdir = InJobDir:GetValue(req).Value or ""
+    local token = InSendToken:GetValue(req).Value
+    local _ = InResultToken:GetValue(req).Value   -- "load result" re-renders through this
+
+    if jobdir ~= "" and token ~= 0 and not req:IsPreCalc() and not exists(jobdir .. SEP .. "job.json") then
+        local ok, err = pcall(send, req, img, jobdir)
+        if not ok then
+            write_file(jobdir .. SEP .. "status.txt", "error\tsend failed: " .. tostring(err) .. "\n")
+            write_file(jobdir .. SEP .. "job.json", "{}")   -- do not retry on every render
+            print("[ComfyBridge] send failed: " .. tostring(err))
+        end
+    end
+
+    local show = InShow:GetValue(req).Value
+    local note
+    if show == 0 and jobdir ~= "" then
+        local f = jobdir .. SEP .. string.format("result.%04d.cbf", math.floor(req.Time + 0.5))
+        if req:IsPreCalc() then
+            if cbf_size(f) then
+                local ok, out = pcall(load_cbf, f, img, true)
+                if ok and out then OutImage:Set(req, out) trace(jobdir, req, "precalc result") return end
+                note = "precalc failed: " .. tostring(out)
+            else
+                note = "precalc: no result file"
+            end
+        else
+            local ok, out = pcall(load_cbf, f, img, false)
+            if ok and out then
+                OutImage:Set(req, out)
+                trace(jobdir, req, "result shown")
+                return
+            end
+            note = ok and "result not readable: " .. f or ("load failed: " .. tostring(out))
+        end
+    end
+    if jobdir ~= "" then trace(jobdir, req, note or ("input shown (show = " .. tostring(show) .. ")")) end
+    OutImage:Set(req, img)
+end
