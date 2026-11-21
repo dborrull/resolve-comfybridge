@@ -20,7 +20,7 @@ FuRegisterClass("ComfyBridge", CT_Tool, {
     REGS_Category = "ComfyBridge",
     REGS_OpIconString = "CBr",
     REGS_OpDescription = "Run ComfyUI workflows on the image (local ComfyUI or Comfy Cloud)",
-    REGS_URL = "https://github.com/dborrull/nuke-comfybridge",
+    REGS_URL = "https://github.com/dborrull/resolve-comfybridge",
     REG_NoMotionBlurCtrls = true,
     REG_NoBlendCtrls = true,
     REG_OpNoMask = true,
