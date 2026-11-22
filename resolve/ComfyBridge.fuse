@@ -25,8 +25,8 @@ FuRegisterClass("ComfyBridge", CT_Tool, {
     REG_NoBlendCtrls = true,
     REG_OpNoMask = true,
     REG_NoPreCalcProcess = false,
-    REG_Fuse_NoEdit = false,
-    REG_Fuse_NoReload = false,
+    REG_Fuse_NoEdit = true,     -- Edit opens the .fuse in a script editor: not for users
+    REG_Fuse_NoReload = true,   -- Reload is not reliable: restart Resolve after an update
     REG_Version = 1,
 })
 
@@ -81,10 +81,36 @@ local function python()
     return WIN and "python" or "python3"
 end
 
+-- create a folder and its parents. Windows: CreateDirectoryA through ffi (os.execute starts
+-- cmd.exe, about 0.1 s each and a console flash). Folders made in this session are remembered.
+local made = {}
+local mkdir_api
+local function mkdirs(d)
+    if made[d] then return end
+    if WIN then
+        if mkdir_api == nil then
+            pcall(ffi.cdef, "int CreateDirectoryA(const char*, void*);")
+            local ok = pcall(function() return ffi.C.CreateDirectoryA end)
+            mkdir_api = ok and ffi.C or false
+        end
+        if mkdir_api and not d:match("^\\\\") then
+            local path = ""
+            for part in d:gmatch("[^\\/]+") do
+                path = (path == "" and part) or (path .. "\\" .. part)
+                if not path:match("^%a:$") then mkdir_api.CreateDirectoryA(path, nil) end
+            end
+        else   -- no ffi, or a network path (\\server\share)
+            os.execute('if not exist "' .. d .. '" mkdir "' .. d .. '"')
+        end
+    else
+        os.execute('mkdir -p "' .. d .. '"')
+    end
+    made[d] = true
+end
+
 local function tmpdir()
     local d = env("TEMP", env("TMPDIR", "/tmp")) .. SEP .. "comfybridge_resolve"
-    if WIN then os.execute('if not exist "' .. d .. '" mkdir "' .. d .. '"')
-    else os.execute('mkdir -p "' .. d .. '"') end
+    mkdirs(d)
     return d
 end
 
@@ -93,10 +119,6 @@ local function out_base()
         env("USERPROFILE", env("HOME", ".")) .. SEP .. "Documents" .. SEP .. "ComfyBridge" .. SEP .. "resolve")
 end
 
-local function mkdirs(d)
-    if WIN then os.execute('if not exist "' .. d .. '" mkdir "' .. d .. '"')
-    else os.execute('mkdir -p "' .. d .. '"') end
-end
 
 -- Windows: run a command line with no console window and wait for it (io.popen flashes one).
 -- Returns true when it ran, nil to fall back to io.popen.
@@ -276,6 +298,7 @@ local InNum, InText, InCombo, InBool = {}, {}, {}, {}
 -- each choice is a text field (always shows its value) plus a dropdown under it to pick from:
 -- a dropdown's list can be refilled after Create, but its closed display can't show new items
 local InPick = {}
+local InSep = {}           -- blank rows between the parameter groups
 local pick_items = {}       -- what each picker's list holds (CC_ClearList is not reliable)
 local pick_quiet_until = 0   -- ignore picker notifications while a workflow is being loaded
 local PROJECT = {"auto (from the image)", "display-referred", "scene-linear"}
@@ -338,6 +361,21 @@ local function hidden_text(id, notify)
     })
 end
 
+-- an empty row (visible) to separate blocks
+local function gap(id)
+    return self:AddInput(" ", id, {
+        LINKID_DataType = "Text", INPID_InputControl = "LabelControl",
+        INP_External = false, INP_Passive = true, IC_NoLabel = true,
+    })
+end
+
+local function spacer(id)
+    return self:AddInput(" ", id, {
+        LINKID_DataType = "Text", INPID_InputControl = "LabelControl",
+        INP_External = false, INP_Passive = true, IC_NoLabel = true, IC_Visible = false,
+    })
+end
+
 local function int_slider(name, id, lo, hi, def, extra)
     local a = {LINKID_DataType = "Number", INPID_InputControl = "SliderControl",
                INP_Integer = true, INP_MinScale = lo, INP_MaxScale = hi, INP_Default = def}
@@ -354,24 +392,26 @@ function terminal_html(text)
 end
 
 function Create()
-    -- first page before the ports, so Fusion adds no empty "Controls" page;
+    -- Fusion always has a "Controls" page: use it for the main controls (another name leaves it empty);
     -- image ports next, so the node is usable even if a later control fails
-    self:AddControlPage("Comfy")
+    self:AddControlPage("Controls")
     InImage = self:AddInput("Input", "Input", {LINKID_DataType = "Image", LINK_Main = 1})
     OutImage = self:AddOutput("Output", "Output", {LINKID_DataType = "Image", LINK_Main = 1})
 
     InServer = self:AddInput("server (empty = local, or 'cloud')", "Server", {
         LINKID_DataType = "Text", INPID_InputControl = "TextEditControl", TEC_Lines = 1,
     })
-    InTest = button("test connection", "TestConnection", 0.5)
-    InRefreshLib = button("refresh library", "RefreshLibrary", 0.5)
+    InTest = button("test connection", "TestConnection")
+    gap("Gap1")
 
     local wfs = read_index(false)
     local names = {"(choose a workflow)"}
     for _, w in ipairs(wfs) do names[#names + 1] = w.name end
     InWorkflow = combo("workflow", "Workflow", names)
-    InLoad = button("load workflow", "LoadWorkflow")
+    InLoad = button("load workflow", "LoadWorkflow", 0.5)
+    InRefreshLib = button("refresh library", "RefreshLibrary", 0.5)
     InInfo = label("(no workflow loaded)", "Info")
+    gap("Gap2")
 
     self:BeginControlNest("Frames", "FramesNest", true)
     InFirst = int_slider("first frame", "First", 0, 200, 0)
@@ -382,6 +422,7 @@ function Create()
     InChunk = int_slider("chunk size (0 = all)", "Chunk", 0, 50, 0)
     InWorkSize = int_slider("working size (0 = original)", "WorkSize", 0, 2048, 0)
     self:EndControlNest()
+    gap("Gap3")
 
     self:BeginControlNest("Colour", "ColourNest", false)
     InExposure = self:AddInput("send exposure (stops)", "Exposure", {
@@ -393,11 +434,14 @@ function Create()
     InResult = combo("result", "ResultType", RESULT)
     InMatch = combo("match input format", "MatchFormat", MATCH)
     self:EndControlNest()
+    gap("Gap4")
 
     InSend = button("Send to ComfyUI", "Send")
+    gap("Gap5")
     InRefresh = button("load result", "LoadResult", 0.5)
     InOpen = button("open folder", "OpenFolder", 0.5)
     InShow = combo("show", "Show", {"result", "input (plate)"})
+    gap("Gap6")
     -- status as a terminal: a label with HTML (text fields have no colours)
     InStatus = self:AddInput(terminal_html("idle"), "StatusTerm", {
         LINKID_DataType = "Text", INPID_InputControl = "LabelControl",
@@ -406,12 +450,14 @@ function Create()
 
     self:AddControlPage("Params")
     InParamInfo = label("Load a workflow: its parameters show up here.", "ParamInfo")
+    InSep[1] = spacer("PSep1")
     for i = 1, N_TEXT do
         InText[i] = self:AddInput("text " .. i, "PText" .. i, {
             LINKID_DataType = "Text", INPID_InputControl = "TextEditControl",
-            TEC_Lines = 3, IC_Visible = false,
+            TEC_Lines = 6, TEC_Wrap = true, IC_Visible = false,
         })
     end
+    InSep[2] = spacer("PSep2")
     for i = 1, N_NUM do
         InNum[i] = self:AddInput("number " .. i, "PNum" .. i, {
             LINKID_DataType = "Number", INPID_InputControl = "SliderControl",
@@ -420,15 +466,19 @@ function Create()
             INP_MinAllowed = -1e15, INP_MaxAllowed = 1e15,
         })
     end
+    InSep[3] = spacer("PSep3")
     for i = 1, N_COMBO do
+        -- the value (always shown, can be typed) and a picker beside it on the same row
         InCombo[i] = self:AddInput("choice " .. i, "PChoice" .. i, {
             LINKID_DataType = "Text", INPID_InputControl = "TextEditControl",
-            TEC_Lines = 1, IC_Visible = false,
+            TEC_Lines = 1, IC_Visible = false, ICD_Width = 0.62,
+            INP_DoNotifyChanged = true, INP_InitialNotify = false,
         })
-        InPick[i] = combo("pick", "PPick" .. i, {},   -- empty: an item added here can't be removed later
-                          {IC_Visible = false, INP_External = false, INP_DoNotifyChanged = true,
-                           INP_InitialNotify = false})
+        InPick[i] = combo("", "PPick" .. i, {},   -- empty: an item added here can't be removed later
+                          {IC_Visible = false, IC_NoLabel = true, ICD_Width = 0.38, INP_External = false,
+                           INP_DoNotifyChanged = true, INP_InitialNotify = false})
     end
+    InSep[4] = spacer("PSep4")
     for i = 1, N_BOOL do
         InBool[i] = self:AddInput("switch " .. i, "PBool" .. i, {
             LINKID_DataType = "Number", INPID_InputControl = "CheckboxControl",
@@ -497,15 +547,31 @@ local function describe_rows(text)
 end
 
 -- labels / visibility / ranges / combo lists from the description (no values changed)
-local function apply_describe(text)
-    for i = 1, N_NUM do InNum[i]:SetAttrs({IC_Visible = false}) end
-    for i = 1, N_TEXT do InText[i]:SetAttrs({IC_Visible = false}) end
-    for i = 1, N_COMBO do
-        InCombo[i]:SetAttrs({IC_Visible = false})
-        InPick[i]:SetAttrs({IC_Visible = false})
+-- each IC_Visible change re-lays out the whole Inspector (about 0.15 s): only send real changes.
+-- Create makes the Params controls hidden, so "not in the table" means hidden.
+local shown = {}
+local function set_visible(inp, v)
+    if inp and (shown[inp] or false) ~= v then
+        inp:SetAttrs({IC_Visible = v})
+        shown[inp] = v
     end
-    for i = 1, N_BOOL do InBool[i]:SetAttrs({IC_Visible = false}) end
+end
+
+local function apply_visible(want)
+    local all = {}
+    for i = 1, N_NUM do all[#all + 1] = InNum[i] end
+    for i = 1, N_TEXT do all[#all + 1] = InText[i] end
+    for i = 1, N_COMBO do all[#all + 1] = InCombo[i]; all[#all + 1] = InPick[i] end
+    for i = 1, N_BOOL do all[#all + 1] = InBool[i] end
+    for i = 1, #InSep do all[#all + 1] = InSep[i] end
+    for _, inp in ipairs(all) do set_visible(inp, want[inp] or false) end
+end
+
+local function apply_describe(text)
+    -- decide what is visible first, then change only what differs
+    local want = {}
     if not text or text == "" then
+        apply_visible(want)
         set_label(InInfo, "(no workflow loaded)")
         set_label(InParamInfo, "Load a workflow: its parameters show up here.")
         return
@@ -515,17 +581,27 @@ local function apply_describe(text)
     if #meta.warn > 0 then info = info .. "\n! " .. table.concat(meta.warn, "\n! ") end
     set_label(InInfo, info)
     set_label(InParamInfo, (meta.desc and meta.desc ~= "") and meta.desc or (meta.name or ""))
+    local group = {text = 1, num = 2, combo = 3, bool = 4}
+    for _, r in ipairs(slots) do
+        local g = group[r[2]]
+        if g and InSep[g] then want[InSep[g]] = true end
+    end
     for _, r in ipairs(slots) do
         local kind, i, lbl = r[2], tonumber(r[3]), r[5]
         if kind == "num" and InNum[i] then
-            InNum[i]:SetAttrs({LINKS_Name = lbl, IC_Visible = true,
+            want[InNum[i]] = true
+            InNum[i]:SetAttrs({LINKS_Name = lbl, INP_Integer = (r[9] == "1"),
                                INP_MinScale = tonumber(r[7]) or 0, INP_MaxScale = tonumber(r[8]) or 1})
         elseif kind == "text" and InText[i] then
-            InText[i]:SetAttrs({LINKS_Name = lbl, IC_Visible = true})
+            want[InText[i]] = true
+            InText[i]:SetAttrs({LINKS_Name = lbl})
         elseif kind == "bool" and InBool[i] then
-            InBool[i]:SetAttrs({LINKS_Name = lbl, IC_Visible = true})
+            want[InBool[i]] = true
+            InBool[i]:SetAttrs({LINKS_Name = lbl})
         elseif kind == "combo" and InCombo[i] then
-            InCombo[i]:SetAttrs({LINKS_Name = lbl, IC_Visible = true})
+            want[InCombo[i]] = true
+            want[InPick[i]] = true
+            InCombo[i]:SetAttrs({LINKS_Name = lbl})
             -- one SetAttrs per item: a list of {CCS_AddString} in one call is ignored
             local c, opts = InPick[i], split_opts(r[7] or "")
             if table.concat(pick_items[i] or {}, "") ~= table.concat(opts, "") then
@@ -533,9 +609,12 @@ local function apply_describe(text)
                 for _, o in ipairs(opts) do c:SetAttrs({CCS_AddString = o}) end
                 pick_items[i] = opts
             end
-            c:SetAttrs({LINKS_Name = "  pick", IC_Visible = true})
         end
     end
+    apply_visible(want)
+    -- one re-layout so the new labels show even when no visibility changed
+    InParamInfo:SetAttrs({IC_Visible = false})
+    InParamInfo:SetAttrs({IC_Visible = true})
 end
 
 -- default values of the workflow (only on "load workflow", never on comp load)
@@ -548,7 +627,9 @@ local function apply_defaults(text)
         elseif kind == "bool" and InBool[i] then InBool[i]:SetSource(Number(tonumber(r[6]) or 0), 0, 0)
         elseif kind == "combo" and InCombo[i] then
             local opts = split_opts(r[7] or "")
-            InCombo[i]:SetSource(Text(opts[(tonumber(r[6]) or 0) + 1] or opts[1] or ""), 0, 0)
+            local idx = tonumber(r[6]) or 0
+            InCombo[i]:SetSource(Text(opts[idx + 1] or opts[1] or ""), 0, 0)
+            InPick[i]:SetSource(Number(idx), 0, 0)
         end
     end
     InMode:SetSource(Number(meta.mode == "sequence" and 1 or 0), 0, 0)
@@ -566,6 +647,19 @@ local function next_version_dir()
     local base = out_base() .. SEP .. id
     mkdirs(base)
     local n = 0
+    local attr_api = false
+    if WIN then
+        pcall(ffi.cdef, "uint32_t GetFileAttributesA(const char*);")
+        local ok = pcall(function() return ffi.C.GetFileAttributesA end)
+        attr_api = ok and ffi.C or false
+    end
+    if attr_api then
+        -- highest existing vNNN, without a shell (io.popen flashes a console window)
+        for v = 1, 999 do
+            if attr_api.GetFileAttributesA(base .. SEP .. string.format("v%03d", v)) ~= 0xFFFFFFFF then n = v end
+        end
+        return base .. SEP .. string.format("v%03d", n + 1)
+    end
     local h = io.popen(WIN and ('dir /b /ad "' .. base .. '" 2>nul') or ('ls "' .. base .. '" 2>/dev/null'))
     if h then
         for line in h:lines() do
@@ -685,16 +779,36 @@ local function pick_index(inp)
     return nil
 end
 
+local function choice_index(inp)
+    for i = 1, N_COMBO do if InCombo[i] == inp then return i end end
+    return nil
+end
+
+local function combo_opts(i, time)
+    local _, slots = describe_rows(InDescribe:GetSource(time).Value or "")
+    for _, r in ipairs(slots) do
+        if r[2] == "combo" and tonumber(r[3]) == i then return split_opts(r[7] or "") end
+    end
+    return nil
+end
+
 function NotifyChanged(inp, param, time)
     local pi = pick_index(inp)
     if pi then
         if os.time() < pick_quiet_until or not param then return end
-        local _, slots = describe_rows(InDescribe:GetSource(time).Value or "")
-        for _, r in ipairs(slots) do
-            if r[2] == "combo" and tonumber(r[3]) == pi then
-                local o = split_opts(r[7] or "")[math.floor((param.Value or 0) + 0.5) + 1]
-                if o then InCombo[pi]:SetSource(Text(o), 0, 0) end
-            end
+        local opts = combo_opts(pi, time) or {}
+        local o = opts[math.floor((param.Value or 0) + 0.5) + 1]
+        if o and InCombo[pi]:GetSource(time).Value ~= o then InCombo[pi]:SetSource(Text(o), 0, 0) end
+        return
+    end
+    local ci = choice_index(inp)
+    if ci then
+        -- typed in the field: move the picker to the matching option
+        if os.time() < pick_quiet_until or not param then return end
+        local opts = combo_opts(ci, time) or {}
+        local o = match_option(opts, param.Value)
+        for k, v in ipairs(opts) do
+            if v == o and InPick[ci]:GetSource(time).Value ~= k - 1 then InPick[ci]:SetSource(Number(k - 1), 0, 0) end
         end
         return
     end

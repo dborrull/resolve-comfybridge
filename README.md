@@ -47,8 +47,8 @@ python tools/install.py --apply
 ```
 
 This copies the files into `%APPDATA%\Blackmagic Design\DaVinci Resolve\Support\Fusion\Fuses` and writes the Python
-it runs with to `ComfyBridge/python.txt`. Restart Resolve after every change to the .fuse; Inspector › Reload is not
-reliable.
+it runs with to `ComfyBridge/python.txt`. Restart Resolve after installing or updating (the node hides Fusion's
+Edit / Reload buttons: Reload is not reliable).
 
 ## Use
 
