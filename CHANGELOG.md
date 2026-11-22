@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- **cancel** next to *Send*: the helper takes this run's jobs off the ComfyUI queue (local or Cloud), stops the one running and closes its window.
 - **download models**: a console window lists the model files the chosen workflow needs and the local ComfyUI lacks, then downloads the ones with a known link (resuming a `.part` file) into ComfyUI's models folder, after asking. The folder comes from ComfyUI itself or the setting shared with Nuke (`~/.nuke/comfy_bridge_settings.json`, `models_dir`). Files with no known link are listed to download by hand.
 
 ## 0.1.1

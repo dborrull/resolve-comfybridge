@@ -247,6 +247,16 @@ def check_models_present(job, client, no_model, params):
                          % (client.label, "\n".join(lines)))
 
 
+def stop_jobs(client, pending):
+    """Take this run's waiting jobs off the queue, then stop the one running (local and Cloud)."""
+    if pending and not client.cloud:
+        try:
+            client._post_json("/queue", {"delete": list(pending)})
+        except Exception:
+            pass
+    client.interrupt(pending)
+
+
 def is_matte(meta, is_data):
     """True when the result is a matte: "matte": true in the metadata, or a data workflow named "Matte ..."."""
     if meta.get("matte") is not None:
@@ -270,8 +280,19 @@ class Job(object):
         self.log_f.write(line + "\n")
         self.log_f.flush()
 
+    def cancelled(self):
+        """The node's cancel button writes <job>/cancel."""
+        return os.path.exists(self.path("cancel"))
+
+    def check(self):
+        if self.cancelled():
+            raise KeyboardInterrupt()
+        return False
+
     def status(self, state, msg):
         """state: running / done / error / cancelled. One line the Fuse shows."""
+        if state == "running":
+            self.check()
         self.log(msg)
         with open(self.path("status.txt"), "w", encoding="utf-8") as f:
             f.write("%s\t%s\n" % (state, esc(msg)))
@@ -426,7 +447,7 @@ def run(job):
             for ci, chunk in enumerate(chunks):
                 job.status("running", "%s working on frames %d-%d (job %d/%d)"
                            % (label, chunk[0], chunk[-1], ci + 1, len(chunks)))
-                hist = wait_for(client, jobs[ci], pending=jobs[ci:])
+                hist = wait_for(client, jobs[ci], is_cancelled=job.check, pending=jobs[ci:])
                 imgs = output_images(hist, save_id)
                 nums = seq.output_frames(chunk, len(imgs), ratio, first_out)
                 for num, im in zip(nums, imgs):
@@ -450,7 +471,7 @@ def run(job):
                 pending = [x[1] for x in jobs]
             for i, (f, pid) in enumerate(jobs):
                 job.status("running", "%s working on frame %d (%d/%d)" % (label, f, i + 1, len(jobs)))
-                hist = wait_for(client, pid, pending=[x[1] for x in jobs[i:]])
+                hist = wait_for(client, pid, is_cancelled=job.check, pending=[x[1] for x in jobs[i:]])
                 imgs = output_images(hist, save_id)
                 if not imgs:
                     raise ComfyError("Frame %d returned no image." % f)
@@ -458,7 +479,7 @@ def run(job):
                 results[f] = client.download(imgs[0], os.path.join(out_dir, "result.%04d%s" % (f, ext)))
                 pending = [x[1] for x in jobs[i + 1:]]
     except KeyboardInterrupt:
-        client.interrupt(pending)
+        stop_jobs(client, pending)
         raise
 
     # 3. back to the plate's space -> raw frames for the Fuse (+ EXR for a Loader)
@@ -518,6 +539,7 @@ def cmd_run(args):
         print("\nDone. In Resolve, press 'load result' on the ComfyBridge node.")
     except KeyboardInterrupt:
         job.status("cancelled", "Cancelled by the user.")
+        ok = job.cancelled()   # cancelled from the node: close the window like a finished job
     except ComfyError as e:
         job.status("error", str(e))
     except Exception as e:

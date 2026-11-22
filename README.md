@@ -65,7 +65,8 @@ Edit / Reload buttons: Reload is not reliable).
    **download models** lists the model files the workflow needs that ComfyUI lacks and downloads the ones with a
    known link, after asking.
 4. Set the frame range (*current frame only* / *use comp range*), then **Send to ComfyUI**. Keep the node in a
-   viewer, because the node can only read frames while it renders. A *ComfyBridge* console window shows the progress.
+   viewer, because the node can only read frames while it renders. A *ComfyBridge* console window shows the progress;
+   **cancel** stops it.
 5. **load result**: the node outputs the result (*show* › *input* to compare). The status box at the bottom says
    which frames have a result and where the viewer is.
 6. **copy Loader** puts a Loader for the result EXRs on the clipboard: Ctrl+V in the Nodes view. (Resolve Free
@@ -77,4 +78,4 @@ Edit / Reload buttons: Reload is not reliable).
 ## Not yet (Nuke features to port)
 
 Mask input and inpaint comp, extra inputs (aux / layers), reload parameters from a result,
-chunk retry, the cancel button (close the console window or press Ctrl+C there), and Mac / Linux testing.
+chunk retry, and Mac / Linux testing.

@@ -548,7 +548,8 @@ function Create()
     self:EndControlNest()
     gap("Gap4")
 
-    InSend = button("Send to ComfyUI", "Send")
+    InSend = button("Send to ComfyUI", "Send", 0.67)
+    InCancel = button("cancel", "Cancel", 0.33)
     gap("Gap5")
     InRefresh = button("load result", "LoadResult", 0.34)
     InOpen = button("open folder", "OpenFolder", 0.33)
@@ -985,6 +986,18 @@ function NotifyChanged(inp, param, time)
         InSendToken:SetSource(Number(os.time()), 0, 0)
         set_status("sending " .. jobdir:match("[^\\/]+$") ..
                   ". Keep this node in a viewer; a ComfyBridge window shows the progress. Then press load result.")
+    elseif inp == InCancel then
+        if repeated(InCancel) then return end
+        local jobdir = InJobDir:GetSource(time).Value or ""
+        if jobdir == "" then set_status("nothing sent yet.") return end
+        local st = read_status(jobdir)
+        if st:match("^done") or st:match("^error") or st:match("^cancelled") then
+            set_status("nothing to cancel: " .. st)
+            return
+        end
+        write_file(jobdir .. SEP .. "cancel", os.date("%H:%M:%S") .. "\n")
+        set_status("cancelling " .. jobdir:match("[^\\/]+$") ..
+                   ": the ComfyBridge window stops ComfyUI and closes.")
     elseif inp == InRefresh then
         local jobdir = InJobDir:GetSource(time).Value
         local msg = read_status(jobdir)
