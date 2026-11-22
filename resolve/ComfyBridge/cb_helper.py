@@ -28,6 +28,7 @@ import numpy as np  # noqa: E402
 
 import cb_colour  # noqa: E402
 import cb_io  # noqa: E402
+from comfybridge import models as cb_models  # noqa: E402
 from comfybridge import sequence as seq  # noqa: E402
 from comfybridge.client import ComfyClient, ComfyError, is_cloud  # noqa: E402
 from comfybridge.workflows import (SAVE_TYPES, adapt_for_cloud, apply_server_options,  # noqa: E402
@@ -35,7 +36,7 @@ from comfybridge.workflows import (SAVE_TYPES, adapt_for_cloud, apply_server_opt
                                    load_workflow, output_images, param_specs,
                                    resolve_model_files, scan_library, wait_for)
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 
 # parameter slots of the Fuse (must match ComfyBridge.fuse)
 SLOTS = {"num": 10, "text": 4, "combo": 6, "bool": 4}
@@ -216,6 +217,43 @@ def cmd_test(args):
 
 
 # ---- run ---------------------------------------------------------------------
+CACHE = "cache"   # raw float frames (.cbf) shared with the node; the EXRs stay at the top of the job folder
+
+
+def plate_path(job, f):
+    p = job.path(CACHE, "plate.%04d.cbf" % f)
+    return p if os.path.exists(p) else job.path("plate.%04d.cbf" % f)   # jobs from before the cache folder
+
+
+def check_models_present(job, client, no_model, params):
+    """Stop before uploading when the server lacks a model file the workflow loads (a model
+    picked in Params instead is fine). Comfy Cloud lists models unreliably: only logged there."""
+    catalog = cb_models.load_catalog()
+    lines = []
+    for m in no_model:   # "node.input: file"
+        where, _, val = m.partition(": ")
+        nid, _, inp = where.partition(".")
+        if (nid, inp) in params and params[(nid, inp)] != val:
+            continue
+        name = cb_models.basename(val)
+        entry = catalog.get(name, {})
+        folder = entry.get("folder") or cb_models.MODEL_INPUTS.get(inp, "")
+        url = entry.get("url") or entry.get("page") or ""
+        lines.append("  models/%s/%s%s" % (folder, name, ("\n    " + url) if url else ""))
+        job.log("model not found on the server: " + m)
+    if lines and not client.cloud:
+        raise ComfyError("%s does not have the model(s) this workflow needs:\n%s\n"
+                         "Install them in ComfyUI and restart it, or set server to 'cloud'."
+                         % (client.label, "\n".join(lines)))
+
+
+def is_matte(meta, is_data):
+    """True when the result is a matte: "matte": true in the metadata, or a data workflow named "Matte ..."."""
+    if meta.get("matte") is not None:
+        return bool(meta.get("matte"))
+    return is_data and str(meta.get("name") or "").lower().startswith("matte")
+
+
 class Job(object):
     def __init__(self, jobdir):
         self.dir = jobdir
@@ -288,8 +326,7 @@ def run(job):
                          % " and ".join(miss))
     if client.cloud and cloud_unsupported(wf):
         adapt_for_cloud(wf)  # raises with the list
-    for m in resolve_model_files(wf, client.object_info):
-        job.log("model not found on the server: " + m)
+    no_model = resolve_model_files(wf, client.object_info)
     load_id = find_node(wf, str(meta.get("plate_node") or ""), ("LoadImage",))
     save_id = find_node(wf, str(meta.get("save_node") or ""), SAVE_TYPES)
     specs = param_specs(wf, meta)
@@ -307,6 +344,7 @@ def run(job):
         job.log("could not read %s in the node: the workflow default is used" % w)
     for (nid, inp), v in sorted(params.items()):
         job.log("param %s.%s = %s" % (nid, inp, (str(v)[:80] + "...") if len(str(v)) > 80 else v))
+    check_models_present(job, client, no_model, params)
 
     out_type = j.get("output", "auto")
     is_data = (meta.get("output", "data") == "data") if out_type == "auto" else out_type == "data"
@@ -331,7 +369,7 @@ def run(job):
     work = None
     for i, f in enumerate(frames):
         job.status("running", "Preparing frame %d (%d/%d)" % (f, i + 1, len(frames)))
-        img = cb_io.read_cbf(job.path("plate.%04d.cbf" % f))
+        img = cb_io.read_cbf(plate_path(job, f))
         plate_size = (img.shape[1], img.shape[0])
         work = work_dims(plate_size[0], plate_size[1], int(j.get("work_size") or 0))
         disp = rt.to_display(img[..., :3])
@@ -430,6 +468,10 @@ def run(job):
     match = meta.get("match_format", True) is not False
     if j.get("match_format") in ("on", "off"):
         match = j["match_format"] == "on"
+    matte = is_matte(meta, is_data)
+    if matte:
+        job.log("matte workflow: the result goes to the alpha too")
+    os.makedirs(job.path(CACHE), exist_ok=True)
     size = None
     for i, (num, src) in enumerate(sorted(results.items())):
         job.status("running", "Converting frame %d (%d/%d)" % (num, i + 1, len(results)))
@@ -444,16 +486,24 @@ def run(job):
         if match and plate_size and (img.shape[1], img.shape[0]) != plate_size:
             out_rgb = cb_io.resize(out_rgb, plate_size[0], plate_size[1])
             a = cb_io.resize(a, plate_size[0], plate_size[1])
-        if not meta.get("matte") and num in alphas and alphas[num].shape == out_rgb.shape[:2]:
+        if matte:
+            if float(a.min()) > 0.999:
+                a = out_rgb[..., 0:1].copy()   # matte came back as grey RGB: put it in the alpha too
+        elif num in alphas and alphas[num].shape == out_rgb.shape[:2]:
             a = alphas[num][..., None]   # keep the plate alpha on colour / data results
         out = np.concatenate([out_rgb, a], axis=2).astype(np.float32)
         size = (out.shape[1], out.shape[0])
-        cb_io.write_cbf(job.path("result.%04d.cbf" % num), out)
+        cb_io.write_cbf(job.path(CACHE, "result.%04d.cbf" % num), out)
         keep = [(k, v) for k, v in attrs.items() if k in ("prompt", "workflow", "comfybridge")]
         cb_io.write_exr(job.path("result.%04d.exr" % num), out, half=not is_data, attrs=keep)
     nums = sorted(results)
     cb_io.write_json(job.path("done.json"), {"frames": nums, "width": size[0], "height": size[1],
                                              "data": is_data, "seconds": round(time.time() - t0, 1)})
+    for f in frames:   # the plate dumps are only needed to send (~33 MB a frame at UHD)
+        try:
+            os.remove(plate_path(job, f))
+        except OSError:
+            pass
     job.status("done", "%s: %d frame(s) %d-%d, %dx%d, %.0f s" % (
         os.path.basename(job.dir), len(nums), nums[0], nums[-1], size[0], size[1], time.time() - t0))
 

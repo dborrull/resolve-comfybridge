@@ -13,7 +13,7 @@ COMFY_BRIDGE_WORKFLOWS, or Documents/ComfyBridge/workflows), so ComfyUI's
 "Export to ComfyBridge" works for both.
 ]]
 
-local VERSION = "0.1.0"
+local VERSION = "0.1.1"
 
 FuRegisterClass("ComfyBridge", CT_Tool, {
     REGS_Name = "ComfyBridge",
@@ -106,6 +106,117 @@ local function mkdirs(d)
         os.execute('mkdir -p "' .. d .. '"')
     end
     made[d] = true
+end
+
+-- raw frames live in <job>/cache; jobs from before 0.1.1 have them at the top of the job folder
+local CACHE = "cache"
+local function cbf_path(jobdir, kind, f)
+    local name = string.format("%s.%04d.cbf", kind, f)
+    local p = jobdir .. SEP .. CACHE .. SEP .. name
+    if exists(p) then return p end
+    local old = jobdir .. SEP .. name
+    if exists(old) then return old end
+    return p
+end
+
+-- open a folder in Explorer / Finder without a console (cmd's "start" takes a while)
+local shell_api
+local function open_folder(d)
+    if WIN then
+        if shell_api == nil then
+            pcall(ffi.cdef, "void* ShellExecuteA(void*, const char*, const char*, const char*, const char*, int);")
+            local ok, lib = pcall(ffi.load, "shell32")
+            shell_api = ok and lib or false
+        end
+        if shell_api then
+            shell_api.ShellExecuteA(nil, "open", d, nil, nil, 1)
+            return
+        end
+        os.execute('start "" explorer "' .. d .. '"')
+    else
+        os.execute('open "' .. d .. '"')
+    end
+end
+
+-- a Loader as Fusion .setting text: pasted in the Nodes view it becomes a node (works in
+-- Resolve Free, where a Fuse cannot add tools to the comp)
+local function lua_str(v)
+    return '"' .. v:gsub("\\", "\\\\"):gsub('"', '\\"') .. '"'
+end
+
+function loader_setting(name, exr, first, last)
+    local n = last - first + 1
+    return table.concat({
+        "{",
+        "\tTools = ordered() {",
+        "\t\t" .. name .. " = Loader {",
+        "\t\t\tClips = {",
+        "\t\t\t\tClip {",
+        "\t\t\t\t\tID = \"Clip1\",",
+        "\t\t\t\t\tFilename = " .. lua_str(exr) .. ",",
+        "\t\t\t\t\tFormatID = \"OpenEXRFormat\",",
+        "\t\t\t\t\tStartFrame = " .. first .. ",",
+        "\t\t\t\t\tLength = " .. n .. ",",
+        "\t\t\t\t\tLengthSetManually = true,",
+        "\t\t\t\t\tTrimIn = 0,",
+        "\t\t\t\t\tTrimOut = " .. (n - 1) .. ",",
+        "\t\t\t\t\tExtendFirst = 0,",
+        "\t\t\t\t\tExtendLast = 0,",
+        "\t\t\t\t\tLoop = 0,",
+        "\t\t\t\t\tAspectMode = 0,",
+        "\t\t\t\t\tDepth = 0,",
+        "\t\t\t\t\tTimeCode = 0,",
+        "\t\t\t\t\tGlobalStart = " .. first .. ",",
+        "\t\t\t\t\tGlobalEnd = " .. last,
+        "\t\t\t\t}",
+        "\t\t\t},",
+        "\t\t\tInputs = {",
+        "\t\t\t\tGlobalIn = Input { Value = " .. first .. ", },",
+        "\t\t\t\tGlobalOut = Input { Value = " .. last .. ", },",
+        "\t\t\t},",
+        "\t\t\tViewInfo = OperatorInfo { Pos = { 0, 0 } },",
+        "\t\t}",
+        "\t}",
+        "}",
+        ""}, "\n")
+end
+
+-- put text on the clipboard. Windows: user32 / kernel32 through ffi (no console window)
+local clip_api
+function set_clipboard(text)
+    if WIN then
+        if clip_api == nil then
+            pcall(ffi.cdef, [[
+                int OpenClipboard(void*); int EmptyClipboard(void); int CloseClipboard(void);
+                void* SetClipboardData(unsigned int, void*);
+                void* GlobalAlloc(unsigned int, size_t); void* GlobalLock(void*); int GlobalUnlock(void*);
+            ]])
+            local ok = pcall(function() return ffi.C.OpenClipboard and ffi.C.GlobalAlloc end)
+            clip_api = ok and ffi.C or false
+        end
+        if clip_api then
+            local C = clip_api
+            local h = C.GlobalAlloc(2, #text + 1)   -- GMEM_MOVEABLE
+            if h == nil then return false end
+            local mem = C.GlobalLock(h)
+            ffi.copy(mem, text, #text)
+            ffi.cast("char*", mem)[#text] = 0
+            C.GlobalUnlock(h)
+            if C.OpenClipboard(nil) == 0 then return false end
+            C.EmptyClipboard()
+            local done = C.SetClipboardData(1, h) ~= nil   -- CF_TEXT
+            C.CloseClipboard()
+            return done
+        end
+        local f = io.popen("clip", "w")
+        if not f then return false end
+        f:write(text) f:close()
+        return true
+    end
+    local f = io.popen("pbcopy", "w")
+    if not f then return false end
+    f:write(text) f:close()
+    return true
 end
 
 local function tmpdir()
@@ -438,8 +549,9 @@ function Create()
 
     InSend = button("Send to ComfyUI", "Send")
     gap("Gap5")
-    InRefresh = button("load result", "LoadResult", 0.5)
-    InOpen = button("open folder", "OpenFolder", 0.5)
+    InRefresh = button("load result", "LoadResult", 0.34)
+    InOpen = button("open folder", "OpenFolder", 0.33)
+    InMakeLoader = button("copy Loader", "MakeLoader", 0.33)
     InShow = combo("show", "Show", {"result", "input (plate)"})
     gap("Gap6")
     -- status as a terminal: a label with HTML (text fields have no colours)
@@ -760,7 +872,7 @@ local function result_frames(jobdir, time)
     local first = math.floor((InFirst:GetSource(time).Value or 0) + 0.5)
     local last = math.floor((InLast:GetSource(time).Value or 0) + 0.5)
     for f = first, math.min(last, first + 999) do
-        if exists(jobdir .. SEP .. string.format("result.%04d.cbf", f)) then got[#got + 1] = f end
+        if exists(cbf_path(jobdir, "result", f)) then got[#got + 1] = f end
     end
     return got
 end
@@ -851,7 +963,7 @@ function NotifyChanged(inp, param, time)
         local d = InDescribe:GetSource(time).Value
         if not d or d == "" then set_status("load a workflow first.") return end
         local jobdir = next_version_dir()
-        mkdirs(jobdir)
+        mkdirs(jobdir .. SEP .. CACHE)
         local params, bad = param_values(nil, d, time)
         bad.__array = true
         InParams:SetSource(Text(json({params = params, bad = bad})), 0, 0)
@@ -878,7 +990,27 @@ function NotifyChanged(inp, param, time)
     elseif inp == InOpen then
         local jobdir = InJobDir:GetSource(time).Value
         if jobdir and jobdir ~= "" then
-            os.execute((WIN and 'start "" explorer "' or 'open "') .. jobdir .. '"')
+            open_folder(jobdir)
+        end
+    elseif inp == InMakeLoader then
+        if repeated(InMakeLoader) then return end
+        local jobdir = InJobDir:GetSource(time).Value or ""
+        if jobdir == "" then set_status("nothing sent yet.") return end
+        local first
+        for f = math.floor((InFirst:GetSource(time).Value or 0) + 0.5), math.floor((InLast:GetSource(time).Value or 0) + 0.5) do
+            if exists(jobdir .. SEP .. string.format("result.%04d.exr", f)) then first = f break end
+        end
+        if not first then set_status("no result EXRs yet in\n" .. jobdir) return end
+        local last = first
+        while exists(jobdir .. SEP .. string.format("result.%04d.exr", last + 1)) do last = last + 1 end
+        local exr = jobdir .. SEP .. string.format("result.%04d.exr", first)
+        local name = (self.Name .. "_" .. (jobdir:match("[^\\/]+$") or "result")):gsub("[^%w_]", "_")
+        local text = loader_setting(name, exr, first, last)
+        write_file(jobdir .. SEP .. "result_loader.setting", text)
+        if set_clipboard(text) then
+            set_status(string.format("Loader for frames %d-%d copied:\npaste it in the Nodes view (Ctrl+V).", first, last))
+        else
+            set_status("could not use the clipboard: drag result_loader.setting\nfrom the job folder into the Nodes view.")
         end
     end
 end
@@ -896,7 +1028,7 @@ local function send(req, img, jobdir)
         local fimg = img
         if t ~= req.Time then fimg = InImage:GetSource(t, req:GetFlags()) end
         if not fimg then error("no input image at frame " .. t) end
-        dump_cbf(fimg, jobdir .. SEP .. string.format("plate.%04d.cbf", t))
+        dump_cbf(fimg, jobdir .. SEP .. CACHE .. SEP .. string.format("plate.%04d.cbf", t))
         frames[#frames + 1] = t
     end
     local md = img.Metadata or {}
@@ -937,15 +1069,6 @@ local function send(req, img, jobdir)
     print("[ComfyBridge] sent " .. #frames .. " frame(s) to the helper: " .. jobdir)
 end
 
--- one line per render in <job>/process.log (debugging the result display)
-function trace(jobdir, req, msg)
-    local f = io.open(jobdir .. SEP .. "process.log", "ab")
-    if not f then return end
-    f:write(string.format("%s t=%s precalc=%s %s\n", os.date("%H:%M:%S"), tostring(req.Time),
-                          tostring(req:IsPreCalc()), msg))
-    f:close()
-end
-
 function Process(req)
     local img = InImage:GetValue(req)
     local jobdir = InJobDir:GetValue(req).Value or ""
@@ -961,28 +1084,21 @@ function Process(req)
         end
     end
 
-    local show = InShow:GetValue(req).Value
-    local note
-    if show == 0 and jobdir ~= "" then
-        local f = jobdir .. SEP .. string.format("result.%04d.cbf", math.floor(req.Time + 0.5))
+    if InShow:GetValue(req).Value == 0 and jobdir ~= "" then
+        local f = cbf_path(jobdir, "result", math.floor(req.Time + 0.5))
         if req:IsPreCalc() then
             if cbf_size(f) then
                 local ok, out = pcall(load_cbf, f, img, true)
-                if ok and out then OutImage:Set(req, out) trace(jobdir, req, "precalc result") return end
-                note = "precalc failed: " .. tostring(out)
-            else
-                note = "precalc: no result file"
+                if ok and out then OutImage:Set(req, out) return end
             end
         else
             local ok, out = pcall(load_cbf, f, img, false)
             if ok and out then
                 OutImage:Set(req, out)
-                trace(jobdir, req, "result shown")
                 return
             end
-            note = ok and "result not readable: " .. f or ("load failed: " .. tostring(out))
+            if not ok then print("[ComfyBridge] could not read " .. f .. ": " .. tostring(out)) end
         end
     end
-    if jobdir ~= "" then trace(jobdir, req, note or ("input shown (show = " .. tostring(show) .. ")")) end
     OutImage:Set(req, img)
 end

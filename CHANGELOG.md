@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.1
+- **copy Loader**: puts a Loader for the result EXR sequence on the clipboard; paste it in the Nodes view (Ctrl+V). It is also saved as `result_loader.setting` in the job folder. A Fuse can't add tools itself in Resolve Free, and the Media Pool needs the Studio scripting API.
+- **Mattes go to the alpha too**: a data workflow named "Matte …" (or with `"matte": true`) that returns grey RGB now also has it in the alpha.
+- **Tidier job folders**: the raw `.cbf` frames go in `vNNN/cache/`, and the plate dumps are deleted when the job ends (about 33 MB a frame at UHD). Older jobs still load.
+- **Missing models**: with a local ComfyUI, the helper checks the model files before uploading and lists any that are missing (with their `models/` folder) instead of ComfyUI's validation dump.
+- *open folder* opens at once (no console).
+
 ## 0.1.0 (prototype)
 **First version of ComfyBridge for DaVinci Resolve / Fusion, for Resolve Free and Studio.**
 - **ComfyBridge** Fuse for the Fusion page: pick a workflow from the ComfyBridge library (the same as Nuke's), load it, set its knobs in the *Params* tab, send a frame range, and the result comes out of the node. *load result* refreshes it; *show* switches between the result and the input.

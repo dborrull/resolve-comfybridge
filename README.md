@@ -1,6 +1,6 @@
 ![ComfyBridge: ComfyUI workflows inside DaVinci Resolve](docs/comfybridge_resolve_banner.jpg)
 
-# ComfyBridge for DaVinci Resolve / Fusion (prototype v0.1.0)
+# ComfyBridge for DaVinci Resolve / Fusion (prototype v0.1.1)
 
 Run ComfyUI workflows (local ComfyUI or Comfy Cloud) on the image in a Fusion comp and get the result out of the
 node, with the colour round-trip handled. It's the Resolve port of
@@ -66,6 +66,9 @@ Edit / Reload buttons: Reload is not reliable).
    viewer, because the node can only read frames while it renders. A *ComfyBridge* console window shows the progress.
 5. **load result**: the node outputs the result (*show* › *input* to compare). The status box at the bottom says
    which frames have a result and where the viewer is.
+6. **copy Loader** puts a Loader for the result EXRs on the clipboard: Ctrl+V in the Nodes view. (Resolve Free
+   doesn't let a Fuse add nodes or reach the Media Pool.) **open folder** shows the job folder: the EXRs are at the
+   top, the node's raw frames in `cache/`.
 
 <br clear="right">
 
