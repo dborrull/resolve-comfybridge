@@ -117,7 +117,10 @@ def specs_with_server(wf, meta, server, offline_ok=True):
     try:
         client = ComfyClient(server, timeout=5)
         missing = apply_server_options(wf, specs, client.object_info)
-        if missing:
+        if missing and client.cloud:
+            # Comfy Cloud's lists leave out some files it has (the Alpha-Gen LoRA runs there)
+            note = "not in Comfy Cloud's lists (it may still run): " + "; ".join(missing)
+        elif missing:
             note = "not on the server: " + "; ".join(missing)
     except Exception as e:
         if not offline_ok:
