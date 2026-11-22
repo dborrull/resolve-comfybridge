@@ -555,6 +555,14 @@ function Create()
     InOpen = button("open folder", "OpenFolder", 0.33)
     InMakeLoader = button("copy Loader", "MakeLoader", 0.33)
     InShow = combo("show", "Show", {"result", "input (plate)"})
+    gap("Gap7")
+    -- set the node up as it was for a result (empty: this node's last job)
+    InRecallPath = self:AddInput("reload from", "RecallPath", {
+        LINKID_DataType = "Text", INPID_InputControl = "FileControl",
+        FC_IsSaver = false, FC_ClipBrowse = false, INP_External = false,
+        FCS_FilterString = "ComfyBridge result (*.exr)|*.exr|Job file (job.json)|job.json",
+    })
+    InRecall = button("reload parameters", "ReloadParams")
     gap("Gap6")
     -- status as a terminal: a label with HTML (text fields have no colours)
     InStatus = self:AddInput(terminal_html("idle"), "StatusTerm", {
@@ -906,6 +914,83 @@ local function combo_opts(i, time)
     return nil
 end
 
+local function index_of(ids, v)
+    for k, id in ipairs(ids) do if id == v then return k - 1 end end
+    return nil
+end
+
+-- "reload parameters": workflow, settings and Params values of a result (helper: recall)
+function recall(time)
+    local p = (InRecallPath:GetSource(time).Value or ""):gsub('^%s*"?', ""):gsub('"?%s*$', "")
+    if p == "" then p = InJobDir:GetSource(time).Value or "" end
+    if p == "" then set_status("pick a result EXR (or a job.json) in 'reload from' first.") return end
+    local text, err = helper_sync('recall --path "' .. p .. '" --server "'
+                                  .. (InServer:GetSource(time).Value or "") .. '"')
+    if not text then set_status("reload: " .. tostring(err)) return end
+    local rows = parse_lines(text)
+    if rows[1] and rows[1][1] == "error" then set_status("reload: " .. (rows[1][2] or "")) return end
+    local meta, slots = describe_rows(text)
+    local values, sets = {}, {}
+    for _, r in ipairs(rows) do
+        if r[1] == "value" then values[r[2]] = r[3] or "" elseif r[1] == "set" then sets[r[2]] = r[3] end
+    end
+
+    -- the workflow, as "load workflow" would
+    local wfs, idx = read_index(false), nil
+    for k, w in ipairs(wfs) do
+        if (w.file:match("[^\\/]+$") or w.file) == meta.file then idx = k end
+    end
+    if idx then InWorkflow:SetSource(Number(idx), 0, 0) end
+    pick_quiet_until = os.time() + 2
+    InDescribe:SetSource(Text(text), 0, 0)
+    apply_describe(text)
+    apply_defaults(text)
+
+    -- its Params values
+    local n = 0
+    for _, r in ipairs(slots) do
+        local kind, i, v = r[2], tonumber(r[3]), values[r[4]]
+        if v ~= nil then
+            n = n + 1
+            if kind == "num" and InNum[i] then InNum[i]:SetSource(Number(tonumber(v) or 0), 0, 0)
+            elseif kind == "text" and InText[i] then InText[i]:SetSource(Text(v), 0, 0)
+            elseif kind == "bool" and InBool[i] then
+                local on = (v == "1" or v:lower() == "true" or (tonumber(v) or 0) ~= 0)
+                InBool[i]:SetSource(Number(on and 1 or 0), 0, 0)
+            elseif kind == "combo" and InCombo[i] then
+                local opts = split_opts(r[7] or "")
+                InCombo[i]:SetSource(Text(v), 0, 0)
+                for k, o in ipairs(opts) do if o == v then InPick[i]:SetSource(Number(k - 1), 0, 0) end end
+            end
+        end
+    end
+
+    -- its frame range and settings
+    local num = function(k) return tonumber(sets[k] or "") end
+    if num("first") then InFirst:SetSource(Number(num("first")), 0, 0) end
+    if num("last") then InLast:SetSource(Number(num("last")), 0, 0) end
+    if sets.mode then InMode:SetSource(Number(sets.mode == "sequence" and 1 or 0), 0, 0) end
+    if num("chunk") then InChunk:SetSource(Number(num("chunk")), 0, 0) end
+    if num("work_size") then InWorkSize:SetSource(Number(num("work_size")), 0, 0) end
+    if num("exposure") then InExposure:SetSource(Number(num("exposure")), 0, 0) end
+    for key, pair in pairs({project = {InProject, PROJECT_ID}, send = {InSendAs, SEND_ID},
+                            output = {InResult, RESULT_ID}, match_format = {InMatch, MATCH_ID}}) do
+        local k = sets[key] and index_of(pair[2], sets[key])
+        if k then pair[1]:SetSource(Number(k), 0, 0) end
+    end
+
+    -- a job of this computer: show its results too
+    if meta.jobdir and meta.jobdir ~= "" then
+        InJobDir:SetSource(Text(meta.jobdir), 0, 0)
+        InResultToken:SetSource(Number(os.time() + math.random()), 0, 0)
+    end
+    local msg = string.format("reloaded from %s:\n%s, %d parameter(s)", meta.from or p, meta.name or meta.file or "?", n)
+    if not idx then msg = msg .. "\n(the workflow is not in the list: refresh library)" end
+    if meta.lost and meta.lost ~= "" then msg = msg .. "\nnot in the workflow any more: " .. meta.lost end
+    if meta.jobdir and meta.jobdir ~= "" then msg = msg .. "\nthe node shows that job's result" end
+    set_status(msg)
+end
+
 function NotifyChanged(inp, param, time)
     local pi = pick_index(inp)
     if pi then
@@ -965,6 +1050,9 @@ function NotifyChanged(inp, param, time)
         apply_describe(text)
         apply_defaults(text)
         set_status("workflow loaded. Check the Params tab, then Send.")
+    elseif inp == InRecall then
+        if repeated(InRecall) then return end
+        recall(time)
     elseif inp == InUseRange then
         local first, last = comp_range()
         InFirst:SetSource(Number(first), 0, 0)

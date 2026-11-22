@@ -72,10 +72,12 @@ Edit / Reload buttons: Reload is not reliable).
 6. **copy Loader** puts a Loader for the result EXRs on the clipboard: Ctrl+V in the Nodes view. (Resolve Free
    doesn't let a Fuse add nodes or reach the Media Pool.) **open folder** shows the job folder: the EXRs are at the
    top, the node's raw frames in `cache/`.
+7. **reload parameters** sets the node up as it was for a result (workflow, Params, frames, colour). Pick the
+   result's EXR in *reload from* (a Nuke ComfyBridge EXR works too), or leave it empty for this node's last job.
 
 <br clear="right">
 
 ## Not yet (Nuke features to port)
 
-Mask input and inpaint comp, extra inputs (aux / layers), reload parameters from a result,
+Mask input and inpaint comp, extra inputs (aux / layers),
 chunk retry, and Mac / Linux testing.

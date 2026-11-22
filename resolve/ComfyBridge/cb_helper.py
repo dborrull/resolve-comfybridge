@@ -17,6 +17,7 @@ inside values are escaped as \\t, \\n, \\\\.
 import argparse
 import json
 import os
+import struct
 import sys
 import time
 import traceback
@@ -153,9 +154,14 @@ def assign_slots(specs):
 
 
 def cmd_describe(args):
-    path = find_workflow(args.workflow)
+    write_lines(args.out, describe(args.workflow, args.server)[0])
+
+
+def describe(workflow, server):
+    """(rows for the node, specs) of a workflow."""
+    path = find_workflow(workflow)
     wf, meta = load_workflow(path)
-    specs, note = specs_with_server(wf, meta, server_of(args.server))
+    specs, note = specs_with_server(wf, meta, server_of(server))
     slots, left = assign_slots(specs)
     kind = seq.sequence_kind(meta)
     rows = [("meta", "file", os.path.basename(path)),
@@ -174,7 +180,7 @@ def cmd_describe(args):
     if left:
         rows.append(("meta", "warn", "%d parameters do not fit in the node: %s"
                      % (len(left), ", ".join(s["label"] for s in left))))
-    if is_cloud(server_of(args.server)) and cloud_unsupported(wf):
+    if is_cloud(server_of(server)) and cloud_unsupported(wf):
         rows.append(("meta", "warn", "not for Comfy Cloud: " + ", ".join(cloud_unsupported(wf))))
     for kind_, i, s in slots:
         tip = s.get("tooltip") or ""
@@ -198,7 +204,79 @@ def cmd_describe(args):
             rows.append(("slot", "combo", i, s["knob"], s["label"], idx, "\x1f".join(opts), tip))
         else:
             rows.append(("slot", "text", i, s["knob"], s["label"], s["default"], tip))
-    write_lines(args.out, rows)
+    return rows, specs
+
+
+# ---- recall: set the node up as it was for a result ---------------------------
+def exr_header_attrs(path):
+    """String attributes of an EXR header, without reading the pixels."""
+    with open(path, "rb") as f:
+        buf = f.read(8 << 20)
+        while True:
+            try:
+                attrs, _ = cb_io._parse_header(buf)
+                break
+            except (IndexError, struct.error):
+                more = f.read(32 << 20)
+                if not more:
+                    raise
+                buf += more
+    return dict((k, v[1].decode("utf-8", "replace")) for k, v in attrs.items() if v[0] == "string")
+
+
+def recall_info(path):
+    """(workflow file, {knob or "node.input": value}, settings, Resolve job folder or "", source text).
+    path: a job folder, its job.json, or a result EXR (Resolve or Nuke)."""
+    path = path.strip().strip('"')
+    d = path if os.path.isdir(path) else os.path.dirname(path)
+    jf = os.path.join(d, "job.json")
+    if os.path.isfile(jf) and (os.path.isdir(path) or path.lower().endswith((".json", ".exr"))):
+        with open(jf, "r", encoding="utf-8") as f:
+            j = json.load(f)
+        if j.get("workflow"):
+            vals = dict(j.get("params") or {})
+            try:
+                snap = json.loads(j.get("params_snapshot") or "null")
+            except ValueError:
+                snap = None
+            if isinstance(snap, dict) and isinstance(snap.get("params"), dict):
+                vals.update(snap["params"])
+            return j["workflow"], vals, j.get("settings") or {}, d, "job " + os.path.basename(d)
+    if not path.lower().endswith(".exr") or not os.path.isfile(path):
+        raise ComfyError("Pick a ComfyBridge result EXR or job folder: " + path)
+    info = exr_header_attrs(path).get("comfybridge")
+    if not info:
+        raise ComfyError("No ComfyBridge metadata in this EXR (made before ComfyBridge stored it, "
+                         "or another program rewrote it): " + path)
+    info = json.loads(info)
+    settings = info.get("knobs") if info.get("host") == "resolve" else {}
+    if not settings and info.get("frames"):
+        settings = {"first": info["frames"][0], "last": info["frames"][-1]}
+    src = "%s, node %s, %s" % (info.get("host") or "nuke", info.get("node", "?"), info.get("time", "?"))
+    return info.get("workflow") or "", info.get("params") or {}, settings or {}, "", src
+
+
+def cmd_recall(args):
+    wf_ref, vals, settings, jobdir, src = recall_info(args.path)
+    if not wf_ref:
+        raise ComfyError("The result does not say which workflow made it.")
+    rows, specs = describe(os.path.basename(wf_ref.replace("\\", "/")), args.server)
+    found, used = [], set()
+    for sp in specs:
+        key = "%s.%s" % (sp["node"], sp["input"])
+        for k in (sp["knob"], key):
+            if k in vals:
+                found.append(("value", sp["knob"], vals[k]))
+                used.add(k)
+                break
+    lost = sorted(k for k in vals if k not in used and "." in k)
+    rows.append(("meta", "from", src))
+    rows.append(("meta", "jobdir", jobdir))
+    if lost:
+        rows.append(("meta", "lost", ", ".join(lost)))
+    for k, v in sorted(settings.items()):
+        rows.append(("set", k, v))
+    write_lines(args.out, rows + found)
 
 
 def cmd_test(args):
@@ -697,6 +775,10 @@ def main(argv=None):
     p.add_argument("--workflow", required=True)
     p.add_argument("--server", default="")
     p.add_argument("--out", required=True)
+    p = sub.add_parser("recall")
+    p.add_argument("--path", required=True)
+    p.add_argument("--server", default="")
+    p.add_argument("--out", required=True)
     p = sub.add_parser("test")
     p.add_argument("--server", default="")
     p.add_argument("--out", required=True)
@@ -722,7 +804,7 @@ def main(argv=None):
             ask("\nPress Enter to close this window.")
         return rc
     try:
-        {"index": cmd_index, "describe": cmd_describe, "test": cmd_test}[args.cmd](args)
+        {"index": cmd_index, "describe": cmd_describe, "test": cmd_test, "recall": cmd_recall}[args.cmd](args)
     except Exception as e:
         out = getattr(args, "out", None)
         if out:
