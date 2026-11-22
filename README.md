@@ -18,6 +18,8 @@ Relight and a colour round-trip test. See [FEASIBILITY.md](FEASIBILITY.md) for w
 
 ## How it works
 
+![ComfyBridge between MediaIn and MediaOut in the Fusion page](docs/node_graph.png)
+
 - `resolve/ComfyBridge.fuse`: the node (Lua). Resolve Free has no Python scripting since 21.1, and Clip() can't write
   files there. So the node dumps the frames itself as raw float (`.cbf`, through LuaJIT ffi) and launches the helper.
 - `resolve/ComfyBridge/cb_helper.py`: an external helper, run with the system Python (numpy + Pillow). It does the
@@ -52,12 +54,18 @@ Edit / Reload buttons: Reload is not reliable).
 
 ## Use
 
+<img src="docs/inspector.png" alt="The ComfyBridge node's Inspector: server, workflow, frames, colour, send and status" width="380" align="right">
+
 1. Fusion page › Shift+Space › **ComfyBridge**, after a MediaIn. View it.
 2. *server*: empty means local `127.0.0.1:8188`, `cloud` means Comfy Cloud. **test connection** checks it.
-3. Pick a **workflow**, then **load workflow**. Its knobs appear in the **Params** tab.
+3. Pick a **workflow**, then **load workflow**. Its knobs appear in the **Params** tab. A list option can be picked
+   from the dropdown beside it, or typed (the name, part of it, or its number).
 4. Set the frame range (*current frame only* / *use comp range*), then **Send to ComfyUI**. Keep the node in a
    viewer, because the node can only read frames while it renders. A *ComfyBridge* console window shows the progress.
-5. **load result**: the node outputs the result (*show* › *input* to compare).
+5. **load result**: the node outputs the result (*show* › *input* to compare). The status box at the bottom says
+   which frames have a result and where the viewer is.
+
+<br clear="right">
 
 ## Not yet (Nuke features to port)
 

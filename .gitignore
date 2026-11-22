@@ -7,3 +7,5 @@ __pycache__/
 resolve/ComfyBridge/python.txt
 .DS_Store
 Thumbs.db
+!docs/**/*.png
+!docs/*.png
