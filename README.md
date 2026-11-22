@@ -2,6 +2,8 @@
 
 # ComfyBridge for DaVinci Resolve / Fusion (prototype v0.1.1)
 
+*By David Borrull, VFX compositor. Repository: `resolve-comfybridge`. GPL-3.0 licence (see [LICENSE](LICENSE)).*
+
 Run ComfyUI workflows (local ComfyUI or Comfy Cloud) on the image in a Fusion comp and get the result out of the
 node, with the colour round-trip handled. It's the Resolve port of
 [ComfyBridge for Nuke](https://github.com/dborrull/nuke-comfybridge), and it works in **Resolve Free and Studio**.
@@ -28,7 +30,7 @@ Relight and a colour round-trip test. See [FEASIBILITY.md](FEASIBILITY.md) for w
   colour conversion, upload, run and download, then writes `result.####.cbf` (read by the node) plus
   `result.####.exr` (scene values, with the ComfyUI metadata in the header) for a Loader.
 - `resolve/ComfyBridge/comfybridge/`: copied from the Nuke repo at `6ee60b5` (client, workflows, sequence…).
-  Keep the two in sync by hand.
+  Keep the two in sync by hand. It keeps its MIT licence ([its LICENSE](resolve/ComfyBridge/comfybridge/LICENSE)).
 - Workflow library: the Nuke one (`~/.nuke/comfy_bridge_workflows`), or `COMFY_BRIDGE_WORKFLOWS`, or
   `Documents/ComfyBridge/workflows`. Export to ComfyBridge in ComfyUI works for both.
 - Results go to `Documents/ComfyBridge/resolve/<node id>/v001, v002…` (override: `COMFY_BRIDGE_RESOLVE_OUT`).

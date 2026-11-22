@@ -1,5 +1,5 @@
 # ComfyBridge for DaVinci Resolve - by David Borrull
-# MIT License - Copyright (c) 2026 David Borrull. See LICENSE.
+# GPL-3.0-or-later - Copyright (c) 2026 David Borrull. See LICENSE.
 """Image files exchanged with the Fuse and with ComfyUI. numpy only (+ PIL for PNG).
 
 Raw frames (.cbf) are what the Fuse can write and read itself (Clip() cannot write in

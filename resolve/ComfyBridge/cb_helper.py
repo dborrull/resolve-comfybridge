@@ -1,5 +1,5 @@
 # ComfyBridge for DaVinci Resolve - by David Borrull
-# MIT License - Copyright (c) 2026 David Borrull. See LICENSE.
+# GPL-3.0-or-later - Copyright (c) 2026 David Borrull. See LICENSE.
 """External helper of the ComfyBridge Fuse. Runs with the system Python (numpy + PIL),
 outside Resolve: Resolve Free has no Python scripting since 21.1, and Fuses cannot
 do HTTP or write image files on their own. The Fuse launches it with io.popen /

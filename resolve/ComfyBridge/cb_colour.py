@@ -1,5 +1,5 @@
 # ComfyBridge for DaVinci Resolve - by David Borrull
-# MIT License - Copyright (c) 2026 David Borrull. See LICENSE.
+# GPL-3.0-or-later - Copyright (c) 2026 David Borrull. See LICENSE.
 """Colour round-trip for the Fusion page (numpy only, exactly invertible).
 
 What the Fuse receives depends on the project (measured in Resolve 20.3):

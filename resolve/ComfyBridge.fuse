@@ -1,6 +1,6 @@
 --[[
 ComfyBridge for DaVinci Resolve / Fusion - by David Borrull
-MIT License - Copyright (c) 2026 David Borrull. See LICENSE.
+GPL-3.0-or-later - Copyright (c) 2026 David Borrull. See LICENSE.
 
 Runs ComfyUI workflows (local or Comfy Cloud) on the image coming into this node and
 outputs the result, with the colour round-trip handled. Works in Resolve Free and Studio:
