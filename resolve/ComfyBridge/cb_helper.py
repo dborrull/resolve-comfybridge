@@ -617,7 +617,11 @@ def cmd_models(args):
         return 0
     lic = sorted(set(m.get("licence", "") for m in auto if m.get("licence")))
     if lic:
-        print("\nLicences: %s. Check them before paid work." % ", ".join(lic))
+        named = [x for x in lic if x.lower() != "check model card"]
+        if named:
+            print("\nLicences: %s. Check them before paid work." % ", ".join(named))
+        if len(named) < len(lic):
+            print("\nCheck the licence on the model page before paid work.")
     host = client.label.lower()
     if not any(h in host for h in ("127.0.0.1", "localhost")):
         print("\nComfyUI runs on another machine (%s): the folder must be that machine's models folder."
