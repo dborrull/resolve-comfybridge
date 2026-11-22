@@ -1,3 +1,5 @@
+![ComfyBridge: ComfyUI workflows inside DaVinci Resolve](docs/comfybridge_resolve_banner.jpg)
+
 # ComfyBridge for DaVinci Resolve / Fusion (prototype v0.1.0)
 
 Run ComfyUI workflows (local ComfyUI or Comfy Cloud) on the image in a Fusion comp and get the result out of the
