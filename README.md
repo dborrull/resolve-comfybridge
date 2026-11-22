@@ -56,7 +56,7 @@ Edit / Reload buttons: Reload is not reliable).
 
 ## Use
 
-<img src="docs/inspector.png" alt="The ComfyBridge node's Inspector: server, workflow, frames, colour, send and status" width="380" align="right">
+<img src="docs/inspector.png" alt="The ComfyBridge node's Inspector: server, workflow, frames, colour, send, results, reload and status" width="380" align="right">
 
 1. Fusion page › Shift+Space › **ComfyBridge**, after a MediaIn. View it.
 2. *server*: empty means local `127.0.0.1:8188`, `cloud` means Comfy Cloud. **test connection** checks it.
