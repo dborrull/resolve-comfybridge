@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased
+- **download models**: a console window lists the model files the chosen workflow needs and the local ComfyUI lacks, then downloads the ones with a known link (resuming a `.part` file) into ComfyUI's models folder, after asking. The folder comes from ComfyUI itself or the setting shared with Nuke (`~/.nuke/comfy_bridge_settings.json`, `models_dir`). Files with no known link are listed to download by hand.
+
 ## 0.1.1
 - **copy Loader**: puts a Loader for the result EXR sequence on the clipboard; paste it in the Nodes view (Ctrl+V). It is also saved as `result_loader.setting` in the job folder. A Fuse can't add tools itself in Resolve Free, and the Media Pool needs the Studio scripting API.
 - **Mattes go to the alpha too**: a data workflow named "Matte …" (or with `"matte": true`) that returns grey RGB now also has it in the alpha.

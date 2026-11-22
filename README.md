@@ -61,7 +61,9 @@ Edit / Reload buttons: Reload is not reliable).
 1. Fusion page › Shift+Space › **ComfyBridge**, after a MediaIn. View it.
 2. *server*: empty means local `127.0.0.1:8188`, `cloud` means Comfy Cloud. **test connection** checks it.
 3. Pick a **workflow**, then **load workflow**. Its knobs appear in the **Params** tab. A list option can be picked
-   from the dropdown beside it, or typed (the name, part of it, or its number).
+   from the dropdown beside it, or typed (the name, part of it, or its number). With a local ComfyUI,
+   **download models** lists the model files the workflow needs that ComfyUI lacks and downloads the ones with a
+   known link, after asking.
 4. Set the frame range (*current frame only* / *use comp range*), then **Send to ComfyUI**. Keep the node in a
    viewer, because the node can only read frames while it renders. A *ComfyBridge* console window shows the progress.
 5. **load result**: the node outputs the result (*show* › *input* to compare). The status box at the bottom says
@@ -74,5 +76,5 @@ Edit / Reload buttons: Reload is not reliable).
 
 ## Not yet (Nuke features to port)
 
-Mask input and inpaint comp, extra inputs (aux / layers), model download, reload parameters from a result,
+Mask input and inpaint comp, extra inputs (aux / layers), reload parameters from a result,
 chunk retry, the cancel button (close the console window or press Ctrl+C there), and Mac / Linux testing.

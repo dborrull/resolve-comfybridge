@@ -519,8 +519,9 @@ function Create()
     local names = {"(choose a workflow)"}
     for _, w in ipairs(wfs) do names[#names + 1] = w.name end
     InWorkflow = combo("workflow", "Workflow", names)
-    InLoad = button("load workflow", "LoadWorkflow", 0.5)
-    InRefreshLib = button("refresh library", "RefreshLibrary", 0.5)
+    InLoad = button("load workflow", "LoadWorkflow", 0.34)
+    InModels = button("download models", "DownloadModels", 0.33)
+    InRefreshLib = button("refresh library", "RefreshLibrary", 0.33)
     InInfo = label("(no workflow loaded)", "Info")
     gap("Gap2")
 
@@ -931,6 +932,19 @@ function NotifyChanged(inp, param, time)
         local text, err = helper_sync('test --server "' .. (InServer:GetSource(time).Value or "") .. '"')
         local r = text and parse_lines(text)[1] or {"error", err}
         set_status("connection: " .. (r[2] or "?"))
+    elseif inp == InModels then
+        if repeated(InModels) then return end
+        local w = read_index(false)[InWorkflow:GetSource(time).Value]
+        if not w then set_status("choose a workflow first.") return end
+        local args = 'models --workflow "' .. w.file .. '" --server "' .. (InServer:GetSource(time).Value or "") .. '"'
+        local helper = helper_home() .. SEP .. "cb_helper.py"
+        if WIN then
+            -- a console window: it lists the missing models and asks before downloading
+            os.execute('start "ComfyBridge models" "' .. python() .. '" "' .. helper .. '" ' .. args)
+            set_status("download models: see the 'ComfyBridge models' window.")
+        else
+            set_status('in a terminal, run:\n"' .. python() .. '" "' .. helper .. '" ' .. args)
+        end
     elseif inp == InRefreshLib then
         local wfs, dir = read_index(true)
         set_status(string.format("library: %d workflows in %s. Create a new node to see added ones in the list.",

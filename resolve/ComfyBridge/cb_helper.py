@@ -243,7 +243,7 @@ def check_models_present(job, client, no_model, params):
         job.log("model not found on the server: " + m)
     if lines and not client.cloud:
         raise ComfyError("%s does not have the model(s) this workflow needs:\n%s\n"
-                         "Install them in ComfyUI and restart it, or set server to 'cloud'."
+                         "Press 'download models' on the node (or install them by hand), or set server to 'cloud'."
                          % (client.label, "\n".join(lines)))
 
 
@@ -536,6 +536,132 @@ def cmd_run(args):
     return 0 if ok else 1
 
 
+# ---- models: download the files a workflow needs (in a console window) -------
+SETTINGS = os.path.join(os.path.expanduser("~"), ".nuke", "comfy_bridge_settings.json")   # shared with Nuke
+
+
+def read_settings():
+    try:
+        with open(SETTINGS, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_setting(key, value):
+    s = read_settings()
+    s[key] = value
+    try:
+        os.makedirs(os.path.dirname(SETTINGS), exist_ok=True)
+        with open(SETTINGS, "w", encoding="utf-8") as f:
+            json.dump(s, f, indent=2)
+    except OSError as e:
+        print("could not save the models folder in %s: %s" % (SETTINGS, e))
+
+
+def guess_models_dir(client):
+    """ComfyUI's own models folder: the setting shared with Nuke, else ask the (local) server."""
+    d = os.environ.get("COMFY_BRIDGE_MODELS") or read_settings().get("models_dir") or ""
+    if d and os.path.isdir(d):
+        return d
+    try:
+        paths = client._get_json("/internal/folder_paths")
+        for p in paths.get("checkpoints") or []:
+            p = p[0] if isinstance(p, list) else p
+            if os.path.basename(os.path.normpath(p)) == "checkpoints" and os.path.isdir(p):
+                return os.path.dirname(os.path.normpath(p))
+    except Exception:
+        pass
+    return ""
+
+
+def ask(prompt, default=""):
+    try:
+        a = input(prompt).strip().strip('"')
+    except EOFError:
+        return default
+    return a or default
+
+
+def cmd_models(args):
+    client = ComfyClient(server_of(args.server), timeout=10)
+    if client.cloud:
+        print("On Comfy Cloud the models are on the server: nothing to download.")
+        return 0
+    client.check()
+    wf, meta = load_workflow(find_workflow(args.workflow))
+    print("Workflow: %s\nServer: %s\n" % (meta.get("name") or os.path.basename(args.workflow), client.label))
+    req = cb_models.required_models(wf, meta)
+    present, missing, unknown = cb_models.check_models(req, client.list_models)
+    if not req:
+        print("This workflow loads no model files (or downloads them itself).")
+        return 0
+    if unknown and not missing:
+        print("This ComfyUI can't list its models: can't tell what is missing.")
+        return 0
+    if not missing:
+        print("All %d model(s) of this workflow are already in ComfyUI." % len(req))
+        return 0
+    auto = [m for m in missing if m.get("url")]
+    manual = [m for m in missing if not m.get("url")]
+    print("%d of %d model(s) missing." % (len(missing), len(req)))
+    if auto:
+        print("\nCan be downloaded:")
+    for m in auto:
+        print("  %s/%s" % (m["folder"], m["file"]))
+    if manual:
+        print("\nNo download link known (download by hand into ComfyUI's models folder):")
+        for m in manual:
+            print("  %s/%s\n      %s" % (m["folder"], m["file"], m.get("page") or "search the file name"))
+    if not auto:
+        return 0
+    lic = sorted(set(m.get("licence", "") for m in auto if m.get("licence")))
+    if lic:
+        print("\nLicences: %s. Check them before paid work." % ", ".join(lic))
+    host = client.label.lower()
+    if not any(h in host for h in ("127.0.0.1", "localhost")):
+        print("\nComfyUI runs on another machine (%s): the folder must be that machine's models folder."
+              % client.label)
+    root = guess_models_dir(client)
+    while True:
+        root = ask("\nComfyUI models folder (the one with diffusion_models, vae, loras...)\n[%s]: " % root, root)
+        if root and os.path.isdir(root):
+            break
+        print("folder not found: %r" % root)
+        root = ""
+    if ask("\nDownload %d file(s) to %s? [y/N]: " % (len(auto), root), "n").lower() not in ("y", "yes", "s", "si"):
+        print("Nothing downloaded.")
+        return 0
+    save_setting("models_dir", root.replace("\\", "/"))
+    done, failed = [], []
+    for i, m in enumerate(auto):
+        dest = os.path.join(root, m["folder"], m["file"])
+        label = "%s (%d/%d)" % (m["file"], i + 1, len(auto))
+        print("\n" + label)
+
+        def progress(got, total):
+            if total:
+                sys.stdout.write("\r  %.2f / %.2f GB  %3d%%   " % (got / 1e9, total / 1e9, 100.0 * got / total))
+            else:
+                sys.stdout.write("\r  %.2f GB   " % (got / 1e9))
+            sys.stdout.flush()
+        try:
+            cb_models.download(m["url"], dest, progress)
+            print("\r  done%s" % (" " * 30))
+            done.append(m["file"])
+        except KeyboardInterrupt:
+            print("\n  cancelled: it resumes next time")
+            failed.append(m["file"] + ": cancelled")
+            break
+        except Exception as e:
+            print("\n  failed: %s" % e)
+            failed.append("%s: %s" % (m["file"], e))
+    print("\nDownloaded: %d. %s" % (len(done), ("Not downloaded: " + "; ".join(failed)) if failed else ""))
+    if done:
+        print("In Resolve, press 'load workflow' again so the model lists update.")
+    return 0 if not failed else 1
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="cb_helper")
     sub = ap.add_subparsers(dest="cmd")
@@ -551,9 +677,24 @@ def main(argv=None):
     p = sub.add_parser("run")
     p.add_argument("jobdir")
     p.add_argument("--no-wait", action="store_true")
+    p = sub.add_parser("models")
+    p.add_argument("--workflow", required=True)
+    p.add_argument("--server", default="")
+    p.add_argument("--no-wait", action="store_true")
     args = ap.parse_args(argv)
     if args.cmd == "run":
         return cmd_run(args)
+    if args.cmd == "models":
+        try:
+            rc = cmd_models(args)
+        except KeyboardInterrupt:
+            rc = 1
+        except Exception as e:
+            print("\nerror: %s" % e)
+            rc = 1
+        if not args.no_wait:
+            ask("\nPress Enter to close this window.")
+        return rc
     try:
         {"index": cmd_index, "describe": cmd_describe, "test": cmd_test}[args.cmd](args)
     except Exception as e:
