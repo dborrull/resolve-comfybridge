@@ -31,8 +31,7 @@ Relight and a colour round-trip test. See [FEASIBILITY.md](FEASIBILITY.md) for w
   `result.####.exr` (scene values, with the ComfyUI metadata in the header) for a Loader.
 - `resolve/ComfyBridge/comfybridge/`: copied from the Nuke repo at `6ee60b5` (client, workflows, sequence…).
   Keep the two in sync by hand. It keeps its MIT licence ([its LICENSE](resolve/ComfyBridge/comfybridge/LICENSE)).
-- Workflow library: the Nuke one (`~/.nuke/comfy_bridge_workflows`), or `COMFY_BRIDGE_WORKFLOWS`, or
-  `Documents/ComfyBridge/workflows`. Export to ComfyBridge in ComfyUI works for both.
+- `workflows/`: sample workflows, from the Nuke library at `6ee60b5` (see [Workflows](#workflows)).
 - Results go to `Documents/ComfyBridge/resolve/<node id>/v001, v002…` (override: `COMFY_BRIDGE_RESOLVE_OUT`).
 
 ## Colour
@@ -48,13 +47,45 @@ The node reads the image's own metadata (Resolve tags it):
 
 ## Install
 
-```bash
-python tools/install.py --apply
-```
+1. Install Python 3 if you don't have it, then its two libraries:
 
-This copies the files into `%APPDATA%\Blackmagic Design\DaVinci Resolve\Support\Fusion\Fuses` and writes the Python
-it runs with to `ComfyBridge/python.txt`. Restart Resolve after installing or updating (the node hides Fusion's
-Edit / Reload buttons: Reload is not reliable).
+   ```bash
+   pip install numpy pillow
+   ```
+
+2. Get this repository: `git clone https://github.com/dborrull/resolve-comfybridge.git`, or *Code › Download ZIP*
+   on GitHub and unzip it.
+3. From its folder, install the node:
+
+   ```bash
+   python tools/install.py --apply
+   ```
+
+   This copies the node into `%APPDATA%\Blackmagic Design\DaVinci Resolve\Support\Fusion\Fuses` and writes the
+   Python it runs with to `ComfyBridge/python.txt` (without `--apply` it only lists what would change). Without a
+   ComfyBridge for Nuke library it also adds the bundled workflows to `Documents/ComfyBridge/workflows` (files already
+   there are kept).
+4. Restart Resolve. The node hides Fusion's Edit / Reload buttons: Reload is not reliable.
+5. Pick where the workflows run:
+   - **Local ComfyUI**: install the ComfyBridge custom nodes (*Save EXR (ComfyBridge)*, *Export to ComfyBridge*)
+     from [ComfyBridge for Nuke](https://github.com/dborrull/nuke-comfybridge). **download models** on the node
+     fetches the models a workflow needs.
+   - **Comfy Cloud**: get an API key from your Comfy account and save it in a text file at
+     `Documents/ComfyBridge/comfy_cloud_api_key.txt` (or set `COMFY_API_KEY`). Type `cloud` in the node's *server*.
+
+To update: `git pull` (or a new ZIP), `python tools/install.py --apply` again, and restart Resolve.
+
+### Workflows
+
+The node lists the workflows of a library folder. The first of these that exists is used:
+
+- `COMFY_BRIDGE_WORKFLOWS` (an environment variable with a folder),
+- `~/.nuke/comfy_bridge_workflows`: the ComfyBridge for Nuke library, so both share one,
+- `Documents/ComfyBridge/workflows`: where the installer puts the bundled ones.
+
+`workflows/` in this repository has the ones that work in Resolve today (depth, matte, relight, edit, HDR, upscale,
+outpaint and a colour round-trip test), from the Nuke library. Add your own from ComfyUI with *Export to
+ComfyBridge*, then press **refresh library** on the node.
 
 ## Use
 

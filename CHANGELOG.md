@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- **Bundled workflows**: `workflows/` has the Nuke library's workflows that work in Resolve today, plus the colour round-trip test. Without a Nuke library, `tools/install.py` adds them to `Documents/ComfyBridge/workflows`, keeping files already there. The README's install steps now cover Comfy Cloud's API key and the library.
 - **Licence: GPL-3.0-or-later** (was MIT). Whoever distributes a modified version must publish its source under the same licence. The `comfybridge/` package copied from the Nuke version keeps its MIT licence.
 - **reload parameters**: sets the node up as it was for a result: workflow, Params values, frame range and colour settings. *reload from* takes a result EXR (the metadata in its header, so a Nuke result works too) or a job.json; empty means this node's last job. A job of this computer also becomes the node's result again.
 - **cancel** next to *Send*: the helper takes this run's jobs off the ComfyUI queue (local or Cloud), stops the one running and closes its window.
