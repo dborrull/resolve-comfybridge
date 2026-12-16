@@ -1,6 +1,10 @@
 # Changelog
 
 ## Unreleased
+- **Resolve 21**: the node loads again. Resolve 21 reads a Fuse at startup without `package`, so the node no longer uses it, or `require`, until it runs. Tested in Resolve 21.2.1 with Comfy Cloud.
+- **ACES projects** (ACEScct / ACEScc): Resolve 21 tags the plate as linear with no primaries; *auto* now reads that as ACEScg, which is what Fusion works in there. Before, the colours were sent as linear Rec.709.
+- **send as: ACES 2.0 Rec.709 (approx.)**, the default for ACEScg plates: the model sees about what the ACES 2.0 Rec.709 BT.1886 output shows (before, a plain gamma 2.4 made it lighter and flatter, and clipped everything above 1.0). It is ACES 2.0's tone scale per channel, fitted to Resolve 21.2: mean error 0.011, against 0.14 with gamma 2.4. The round-trip stays exact.
+- **plate is: ACEScg (OCIO / ACES)**, for comps that work in ACEScg through the OCIO tools, which leave Resolve's colour tags as they were.
 - **Bundled workflows**: `workflows/` has the Nuke library's workflows that work in Resolve today, plus the colour round-trip test. Without a Nuke library, `tools/install.py` adds them to `Documents/ComfyBridge/workflows`, keeping files already there. The README's install steps now cover Comfy Cloud's API key and the library.
 - **Licence: GPL-3.0-or-later** (was MIT). Whoever distributes a modified version must publish its source under the same licence. The `comfybridge/` package copied from the Nuke version keeps its MIT licence.
 - **reload parameters**: sets the node up as it was for a result: workflow, Params values, frame range and colour settings. *reload from* takes a result EXR (the metadata in its header, so a Nuke result works too) or a job.json; empty means this node's last job. A job of this computer also becomes the node's result again.

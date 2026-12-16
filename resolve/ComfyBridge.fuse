@@ -33,9 +33,24 @@ FuRegisterClass("ComfyBridge", CT_Tool, {
 -- ---------------------------------------------------------------------------
 -- paths and small utils
 -- ---------------------------------------------------------------------------
-local SEP = package.config:sub(1, 1)
-local WIN = SEP == "\\"
-local ffi = require("ffi")
+-- Resolve 21 loads the file at startup without `package` (and maybe `require`), though the node
+-- has both once it runs: nothing here may use them at load time. detect_os() runs again in Create.
+local SEP, WIN = "\\", true
+local function detect_os()
+    if type(package) == "table" and type(package.config) == "string" then
+        SEP = package.config:sub(1, 1)
+    elseif type(jit) == "table" and type(jit.os) == "string" then
+        SEP = jit.os == "Windows" and "\\" or "/"
+    end
+    WIN = SEP == "\\"
+end
+pcall(detect_os)
+local ffi_mod
+local ffi = {}   -- loads LuaJIT's ffi on first use
+pcall(setmetatable, ffi, {__index = function(_, k)
+    ffi_mod = ffi_mod or require("ffi")
+    return ffi_mod[k]
+end})
 
 local function env(name, default)
     local v = os.getenv(name)
@@ -412,10 +427,11 @@ local InPick = {}
 local InSep = {}           -- blank rows between the parameter groups
 local pick_items = {}       -- what each picker's list holds (CC_ClearList is not reliable)
 local pick_quiet_until = 0   -- ignore picker notifications while a workflow is being loaded
-local PROJECT = {"auto (from the image)", "display-referred", "scene-linear"}
-local PROJECT_ID = {"auto", "display", "linear"}
-local SEND = {"auto", "Rec.709 gamma 2.4 (Managed viewer)", "sRGB", "gamma 2.2", "BT.709 scene (source code values)"}
-local SEND_ID = {"auto", "rec709_g24", "srgb", "g22", "bt709_scene"}
+local PROJECT = {"auto (from the image)", "display-referred", "scene-linear", "ACEScg (OCIO / ACES)"}
+local PROJECT_ID = {"auto", "display", "linear", "acescg"}   -- new items go last: comps store the index
+local SEND = {"auto", "Rec.709 gamma 2.4 (Managed viewer)", "sRGB", "gamma 2.2", "BT.709 scene (source code values)",
+              "ACES 2.0 Rec.709 (approx.)"}
+local SEND_ID = {"auto", "rec709_g24", "srgb", "g22", "bt709_scene", "aces2_rec709"}   -- new items go last
 local RESULT = {"auto (from workflow)", "color (image)", "data (depth / matte / normals)"}
 local RESULT_ID = {"auto", "color", "data"}
 local MATCH = {"auto (from workflow)", "on", "off"}
@@ -503,6 +519,7 @@ function terminal_html(text)
 end
 
 function Create()
+    pcall(detect_os)
     -- Fusion always has a "Controls" page: use it for the main controls (another name leaves it empty);
     -- image ports next, so the node is usable even if a later control fails
     self:AddControlPage("Controls")

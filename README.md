@@ -1,15 +1,18 @@
 ![ComfyBridge: ComfyUI workflows inside DaVinci Resolve](docs/comfybridge_resolve_banner.jpg)
 
-# ComfyBridge for DaVinci Resolve / Fusion (prototype v0.1.1)
+# ComfyBridge for DaVinci Resolve / Fusion (v0.1.1, in development)
 
 *By David Borrull, VFX compositor. Repository: `resolve-comfybridge`. GPL-3.0 licence (see [LICENSE](LICENSE)).*
+
+> **🚧 In active development.** It works (Resolve 20.3 and 21.2, local ComfyUI and Comfy Cloud), but expect changes
+> and rough edges. Issues and feedback are welcome.
 
 Run ComfyUI workflows (local ComfyUI or Comfy Cloud) on the image in a Fusion comp and get the result out of the
 node, with the colour round-trip handled. It's the Resolve port of
 [ComfyBridge for Nuke](https://github.com/dborrull/nuke-comfybridge), and it works in **Resolve Free and Studio**.
 
-Status: **prototype.** Tested in Resolve Free 20.3 on Windows with local ComfyUI 0.38.2 and Comfy Cloud, using depth,
-Relight and a colour round-trip test. See [FEASIBILITY.md](FEASIBILITY.md) for what was measured in Resolve, and
+Status: **in development.** Tested in Resolve Free 20.3 and 21.2.1 on Windows with local ComfyUI 0.38.2 and Comfy
+Cloud, using depth, Relight, HDR and a colour round-trip test. See [FEASIBILITY.md](FEASIBILITY.md) for what was measured in Resolve, and
 [CHANGELOG.md](CHANGELOG.md).
 
 ## Requirements
@@ -40,10 +43,15 @@ The node reads the image's own metadata (Resolve tags it):
 
 - `GammaSpace.Gamma` = 2.4 / 2.2: the project isn't colour managed and the image is display-referred. It's sent as
   it is and comes back as it is.
-- `Gamma` = 1 (RCM / ACES): scene-linear in the timeline gamut. On the way out: exposure, gamut to Rec.709, then
-  *send as* (default Rec.709 g2.4, like the Managed viewer; *BT.709 scene* sends the source code values). On the
-  way back, the exact inverse.
+- `Gamma` = 1 (DaVinci YRGB Color Managed): scene-linear in the timeline gamut. On the way out: exposure, gamut to
+  Rec.709, then *send as* (default Rec.709 g2.4, like the Managed viewer; *BT.709 scene* sends the source code
+  values). On the way back, the exact inverse.
+- ACES projects (ACEScct / ACEScc): Fusion works in ACEScg, which Resolve 21 leaves untagged; *auto* takes it as
+  such. It's sent as **ACES 2.0 Rec.709 (approx.)**, so the model sees about what the ACES Rec.709 output shows:
+  ACES 2.0's tone scale per channel, fitted in Resolve 21.2 (mean error 0.011 on 0–1), and exactly invertible.
 - Data results (depth, mattes) come back raw. `out_colorspace: acescg` results are converted ACEScg → timeline gamut.
+- **OCIO / ACES comps**: after an *OCIOColorSpace* to ACEScg the image keeps Resolve's tags, so set *plate is* to
+  **ACEScg (OCIO / ACES)**. The node then treats the plate as scene-linear ACEScg and returns the result in ACEScg.
 
 ## Install
 

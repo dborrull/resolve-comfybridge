@@ -1,0 +1,96 @@
+--[[
+ComfyBridge for DaVinci Resolve - by David Borrull
+GPL-3.0-or-later - Copyright (c) 2026 David Borrull. See LICENSE.
+
+ComfyBridge environment probe for Resolve 21: which Lua features a Fuse can use.
+Add it after any node (Shift+Space > ComfyBridgeEnv21) and read the label in the Inspector.
+The same report goes to the Console and, if files can be written, to
+%TEMP%\comfybridge_env21.txt. It uses nothing it has not checked first.
+]]
+
+FuRegisterClass("ComfyBridgeEnv21", CT_Tool, {
+    REGS_Name = "ComfyBridgeEnv21",
+    REGS_Category = "ComfyBridge",
+    REGS_OpIconString = "CBe",
+    REGS_OpDescription = "Which Lua features a Fuse can use here",
+    REG_NoMotionBlurCtrls = true,
+    REG_NoBlendCtrls = true,
+    REG_OpNoMask = true,
+})
+
+local function t(name)
+    local ok, v = pcall(function() return _G[name] end)
+    if not ok then return "error" end
+    return type(v)
+end
+
+local function try(label, fn)
+    local ok, v = pcall(fn)
+    return label .. " = " .. (ok and tostring(v) or ("ERROR " .. tostring(v)))
+end
+
+function report()
+    local r = {}
+    r[#r + 1] = try("_VERSION", function() return _VERSION end)
+    for _, g in ipairs({"package", "require", "jit", "bit", "ffi", "io", "os", "debug", "load", "loadstring",
+                        "dofile", "loadfile", "setfenv", "getfenv", "rawget", "bmd", "fu", "fusion", "comp", "app"}) do
+        r[#r + 1] = "global " .. g .. ": " .. t(g)
+    end
+    r[#r + 1] = try("jit.os / version", function() return jit.os .. " / " .. jit.version end)
+    r[#r + 1] = try("package.config", function() return (package.config:gsub("\n", " ")) end)
+    r[#r + 1] = try("require('ffi')", function() local f = require("ffi") return type(f) end)
+    r[#r + 1] = try("ffi.C.GetTickCount", function()
+        local f = require("ffi")
+        pcall(f.cdef, "uint32_t GetTickCount(void);")
+        return f.C.GetTickCount()
+    end)
+    r[#r + 1] = try("os.getenv APPDATA", function() return os.getenv("APPDATA") end)
+    r[#r + 1] = try("os.getenv TEMP", function() return os.getenv("TEMP") end)
+    r[#r + 1] = try("os.time", function() return os.time() end)
+    r[#r + 1] = try("os.execute type", function() return type(os.execute) end)
+    r[#r + 1] = try("os.remove type", function() return type(os.remove) end)
+    r[#r + 1] = try("io.open type", function() return type(io.open) end)
+    r[#r + 1] = try("io.popen type", function() return type(io.popen) end)
+    local tmp = (pcall(function() return os.getenv("TEMP") end) and os.getenv("TEMP")) or "."
+    r[#r + 1] = try("io.open write", function()
+        local f = io.open(tmp .. "\\comfybridge_env21_test.txt", "wb")
+        if not f then return "nil (no file)" end
+        f:write("ok") f:close()
+        return "ok"
+    end)
+    r[#r + 1] = try("io.open read back", function()
+        local f = io.open(tmp .. "\\comfybridge_env21_test.txt", "rb")
+        if not f then return "nil" end
+        local s = f:read("*a") f:close()
+        return s
+    end)
+    r[#r + 1] = try("io.popen 'echo hi'", function()
+        local h = io.popen("echo hi")
+        if not h then return "nil" end
+        local s = h:read("*a") h:close()
+        return (s:gsub("%s+$", ""))
+    end)
+    r[#r + 1] = try("os.execute 'exit 0'", function() return os.execute("exit 0") end)
+    r[#r + 1] = try("self.Comp", function() return type(self.Comp) end)
+    local text = table.concat(r, "\n")
+    print("[ComfyBridgeEnv21]\n" .. text)
+    pcall(function()
+        local f = io.open(tmp .. "\\comfybridge_env21.txt", "wb")
+        if f then f:write(text .. "\n") f:close() end
+    end)
+    return text
+end
+
+function Create()
+    InImage = self:AddInput("Input", "Input", {LINKID_DataType = "Image", LINK_Main = 1})
+    OutImage = self:AddOutput("Output", "Output", {LINKID_DataType = "Image", LINK_Main = 1})
+    local ok, text = pcall(report)
+    InInfo = self:AddInput(ok and text or ("report failed: " .. tostring(text)), "Info", {
+        LINKID_DataType = "Text", INPID_InputControl = "LabelControl",
+        INP_External = false, INP_Passive = true, LBLC_MultiLine = true,
+    })
+end
+
+function Process(req)
+    OutImage:Set(req, InImage:GetValue(req))
+end
