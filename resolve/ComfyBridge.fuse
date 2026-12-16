@@ -549,6 +549,7 @@ function Create()
     InUseCurrent = button("current frame only", "UseCurrent", 0.5)
     InMode = combo("mode", "Mode", {"frames (one job per frame)", "sequence (whole range in one job)"})
     InChunk = int_slider("chunk size (0 = all)", "Chunk", 0, 50, 0)
+    InOverlap = int_slider("chunk overlap (frames)", "Overlap", 0, 16, 8)
     InWorkSize = int_slider("working size (0 = original)", "WorkSize", 0, 2048, 0)
     self:EndControlNest()
     gap("Gap3")
@@ -988,6 +989,7 @@ function recall(time)
     if num("last") then InLast:SetSource(Number(num("last")), 0, 0) end
     if sets.mode then InMode:SetSource(Number(sets.mode == "sequence" and 1 or 0), 0, 0) end
     if num("chunk") then InChunk:SetSource(Number(num("chunk")), 0, 0) end
+    if num("overlap") then InOverlap:SetSource(Number(num("overlap")), 0, 0) end
     if num("work_size") then InWorkSize:SetSource(Number(num("work_size")), 0, 0) end
     if num("exposure") then InExposure:SetSource(Number(num("exposure")), 0, 0) end
     for key, pair in pairs({project = {InProject, PROJECT_ID}, send = {InSendAs, SEND_ID},
@@ -1172,7 +1174,8 @@ local function send(req, img, jobdir)
     bad.__array = true
     local settings = {
         first = first, last = last, mode = (InMode:GetValue(req).Value == 1) and "sequence" or "frames",
-        chunk = InChunk:GetValue(req).Value, work_size = InWorkSize:GetValue(req).Value,
+        chunk = InChunk:GetValue(req).Value, overlap = InOverlap:GetValue(req).Value,
+        work_size = InWorkSize:GetValue(req).Value,
         exposure = InExposure:GetValue(req).Value,
         project = PROJECT_ID[InProject:GetValue(req).Value + 1],
         send = SEND_ID[InSendAs:GetValue(req).Value + 1],
@@ -1181,7 +1184,8 @@ local function send(req, img, jobdir)
     }
     local job = {
         version = VERSION, server = InServer:GetValue(req).Value or "", workflow = meta.file,
-        frames = frames, mode = settings.mode, chunk = settings.chunk, work_size = settings.work_size,
+        frames = frames, mode = settings.mode, chunk = settings.chunk, overlap = settings.overlap,
+        work_size = settings.work_size,
         gamma = gamma, colorspace = md.ColorSpace, project = settings.project, send = settings.send,
         exposure = settings.exposure, output = settings.output, match_format = settings.match_format,
         params = params, param_warnings = bad, params_snapshot = snapshot, node_name = self.Name,

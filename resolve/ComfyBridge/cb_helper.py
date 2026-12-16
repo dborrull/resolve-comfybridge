@@ -301,6 +301,50 @@ def cmd_test(args):
 CACHE = "cache"   # raw float frames (.cbf) shared with the node; the EXRs stay at the top of the job folder
 
 
+def plan_chunks(frames, size, overlap, kind):
+    """Chunks of a sequence run: [frames] when not split. Temporal (video) workflows can be split too,
+    with `overlap` frames shared by neighbouring chunks (cross-faded afterwards); the last one may be shorter."""
+    frames, size = list(frames), int(size or 0)
+    if kind not in (seq.SEQ_BATCH, seq.SEQ_TEMPORAL) or size <= 0 or size >= len(frames):
+        return [frames]
+    overlap = max(0, min(int(overlap or 0), size // 2)) if kind == seq.SEQ_TEMPORAL else 0
+    chunks, start = [], 0
+    while True:
+        chunks.append(frames[start:start + size])
+        if start + size >= len(frames):
+            return chunks
+        start += size - overlap
+
+
+def chunk_weights(chunks):
+    """{frame: [(chunk index, weight), ...]}, weights adding up to 1. Where a chunk starts on frames that
+    earlier chunks already have, it fades in linearly across them (t / (L + 1), t = 1..L)."""
+    w = {}
+    for ci, chunk in enumerate(chunks):
+        shared = [f for f in chunk if f in w]
+        for t, f in enumerate(shared, 1):
+            a = t / (len(shared) + 1.0)
+            w[f] = [(k, x * (1 - a)) for k, x in w[f]] + [(ci, a)]
+        for f in chunk:
+            if f not in w:
+                w[f] = [(ci, 1.0)]
+    return w
+
+
+def read_blend(parts):
+    """[(file, weight)] -> (image, attrs of the first file): the weighted sum of the files."""
+    img, attrs = cb_io.read_image(parts[0][0])
+    if len(parts) == 1:
+        return img, attrs
+    acc = img.astype(np.float64) * parts[0][1]
+    for path, wt in parts[1:]:
+        other = cb_io.read_image(path)[0]
+        if other.shape != img.shape:
+            raise ComfyError("Chunks returned different sizes (%s, %s)." % (img.shape, other.shape))
+        acc += other * wt
+    return acc.astype(np.float32), attrs
+
+
 def plate_path(job, f):
     p = job.path(CACHE, "plate.%04d.cbf" % f)
     return p if os.path.exists(p) else job.path("plate.%04d.cbf" % f)   # jobs from before the cache folder
@@ -461,8 +505,14 @@ def run(job):
     frames = [int(f) for f in j["frames"]]
     mode = j.get("mode", "frames")
     kind = seq.sequence_kind(meta)
+    chunk_size, overlap = int(j.get("chunk") or 0), int(j.get("overlap") or 0)
     if mode == "sequence":
-        seq.check_mode(kind, len(frames), meta)
+        split = kind == seq.SEQ_TEMPORAL and 0 < chunk_size < len(frames)
+        mx = int(seq.constraints(meta).get("max_frames") or 0)
+        if kind == seq.SEQ_TEMPORAL and mx and not split and len(frames) > mx:
+            raise ComfyError("This workflow takes at most %d frames in one job (range: %d).\n"
+                             "Set a chunk size of %d or less, with an overlap of about 8 frames." % (mx, len(frames), mx))
+        seq.check_mode(kind, chunk_size if split else len(frames), meta)
 
     # 1. plate frames -> display PNGs
     in_dir = job.path("_in")
@@ -495,16 +545,22 @@ def run(job):
 
     out_dir = job.path("_out")
     os.makedirs(out_dir, exist_ok=True)
-    results = {}   # output frame number -> downloaded file
+    results = {}   # output frame number -> [(downloaded file, weight)] (more than one where chunks overlap)
     label = "Comfy Cloud" if client.cloud else "ComfyUI"
     pending = []
     try:
         if mode == "sequence":
             ratio = seq.frame_ratio(meta)
             cons = seq.constraints(meta)
-            chunks = seq.make_chunks(frames, int(j.get("chunk") or 0), kind)
+            chunks = plan_chunks(frames, chunk_size, overlap, kind)
             if ratio != 1 and len(chunks) > 1:
+                job.log("this workflow changes the frame count: whole range in one job")
                 chunks = [list(frames)]
+            weights = chunk_weights(chunks)
+            if len(chunks) > 1:
+                shared = sum(1 for f in weights if len(weights[f]) > 1)
+                job.log("%d chunks of up to %d frames%s" % (len(chunks), max(len(c) for c in chunks),
+                        (", %d frame(s) shared and cross-faded" % shared) if shared else ""))
             uploaded = {}
             for i, f in enumerate(frames):
                 job.status("running", "Uploading frame %d (%d/%d)" % (f, i + 1, len(frames)))
@@ -533,7 +589,10 @@ def run(job):
                 nums = seq.output_frames(chunk, len(imgs), ratio, first_out)
                 for num, im in zip(nums, imgs):
                     ext = os.path.splitext(im["filename"])[1].lower() or ".png"
-                    results[num] = client.download(im, os.path.join(out_dir, "result.%04d%s" % (num, ext)))
+                    wt = dict(weights.get(num, [])).get(ci, 1.0)
+                    multi = len(weights.get(num, [])) > 1
+                    dst = "result.%04d%s%s" % (num, (".c%02d" % ci) if multi else "", ext)
+                    results.setdefault(num, []).append((client.download(im, os.path.join(out_dir, dst)), wt))
                 first_out = (nums[-1] + 1) if nums else first_out
                 pending = jobs[ci + 1:]
         else:
@@ -557,7 +616,7 @@ def run(job):
                 if not imgs:
                     raise ComfyError("Frame %d returned no image." % f)
                 ext = os.path.splitext(imgs[0]["filename"])[1].lower() or ".png"
-                results[f] = client.download(imgs[0], os.path.join(out_dir, "result.%04d%s" % (f, ext)))
+                results[f] = [(client.download(imgs[0], os.path.join(out_dir, "result.%04d%s" % (f, ext))), 1.0)]
                 pending = [x[1] for x in jobs[i + 1:]]
     except KeyboardInterrupt:
         stop_jobs(client, pending)
@@ -575,9 +634,9 @@ def run(job):
         job.log("matte workflow: the result goes to the alpha too")
     os.makedirs(job.path(CACHE), exist_ok=True)
     size = None
-    for i, (num, src) in enumerate(sorted(results.items())):
+    for i, (num, parts) in enumerate(sorted(results.items())):
         job.status("running", "Converting frame %d (%d/%d)" % (num, i + 1, len(results)))
-        img, attrs = cb_io.read_image(src)
+        img, attrs = read_blend(parts)
         rgb, a = img[..., :3], img[..., 3:4]
         if is_data:
             out_rgb = rgb

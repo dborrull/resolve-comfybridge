@@ -108,6 +108,8 @@ ComfyBridge*, then press **refresh library** on the node.
 4. Set the frame range (*current frame only* / *use comp range*), then **Send to ComfyUI**. Keep the node in a
    viewer, because the node can only read frames while it renders. A *ComfyBridge* console window shows the progress;
    **cancel** stops it.
+   Video workflows (LTX…) take the whole range in one job; for a long shot, set *chunk size* (for example 49)
+   and the chunks share *chunk overlap* frames (8 by default), cross-faded so the joins don't jump.
 5. **load result**: the node outputs the result (*show* › *input* to compare). The status box at the bottom says
    which frames have a result and where the viewer is.
 6. **copy Loader** puts a Loader for the result EXRs on the clipboard: Ctrl+V in the Nodes view. (Resolve Free

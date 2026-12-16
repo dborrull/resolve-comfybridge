@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- **chunk overlap**: video (temporal) workflows such as LTX can now be split with *chunk size*; neighbouring chunks share *chunk overlap* frames (8 by default, at most half a chunk), cross-faded linearly so the joins don't jump. Before, a temporal workflow always ran the whole range in one job. Too long a range for the workflow now suggests a chunk size.
 - **Resolve 21**: the node loads again. Resolve 21 reads a Fuse at startup without `package`, so the node no longer uses it, or `require`, until it runs. Tested in Resolve 21.2.1 with Comfy Cloud.
 - **ACES projects** (ACEScct / ACEScc): Resolve 21 tags the plate as linear with no primaries; *auto* now reads that as ACEScg, which is what Fusion works in there. Before, the colours were sent as linear Rec.709.
 - **send as: ACES 2.0 Rec.709 (approx.)**, the default for ACEScg plates: the model sees about what the ACES 2.0 Rec.709 BT.1886 output shows (before, a plain gamma 2.4 made it lighter and flatter, and clipped everything above 1.0). It is ACES 2.0's tone scale per channel, fitted to Resolve 21.2: mean error 0.011, against 0.14 with gamma 2.4. The round-trip stays exact.
