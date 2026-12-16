@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- **Mask and Aux inputs**: inpaint and reference workflows now run. A *Mask* input (white = the area to change; grown by *mask grow*, 8 px) goes to the workflow's mask node, and the result is comped back over the plate through it, softened by *comp feather* (6 px). An *Aux* input feeds the workflow's extra inputs (reference, look still, depth…); a still is fine. The info line says what a workflow needs, and Send says which input is missing.
 - **chunk overlap**: video (temporal) workflows such as LTX can now be split with *chunk size*; neighbouring chunks share *chunk overlap* frames (8 by default, at most half a chunk), cross-faded linearly so the joins don't jump. Before, a temporal workflow always ran the whole range in one job. Too long a range for the workflow now suggests a chunk size.
 - **Resolve 21**: the node loads again. Resolve 21 reads a Fuse at startup without `package`, so the node no longer uses it, or `require`, until it runs. Tested in Resolve 21.2.1 with Comfy Cloud.
 - **ACES projects** (ACEScct / ACEScc): Resolve 21 tags the plate as linear with no primaries; *auto* now reads that as ACEScg, which is what Fusion works in there. Before, the colours were sent as linear Rec.709.

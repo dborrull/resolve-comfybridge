@@ -115,12 +115,17 @@ ComfyBridge*, then press **refresh library** on the node.
 6. **copy Loader** puts a Loader for the result EXRs on the clipboard: Ctrl+V in the Nodes view. (Resolve Free
    doesn't let a Fuse add nodes or reach the Media Pool.) **open folder** shows the job folder: the EXRs are at the
    top, the node's raw frames in `cache/`.
-7. **reload parameters** sets the node up as it was for a result (workflow, Params, frames, colour). Pick the
+7. **Mask and Aux inputs**, for the workflows that ask for them (the info line under *workflow* says *needs: …*):
+   - **Mask** (white = the area to change): a Polygon, a Rectangle or any image (its alpha, or its grey when it
+     is opaque). It is grown by *mask grow* before it is sent, and the result is comped back over the plate
+     through the grown mask, softened by *comp feather* (the EXRs get the comp too). Inpaint workflows.
+   - **Aux**: an extra image such as a reference (Wan VACE, Qwen Edit), a look still (LTX layout) or a depth
+     pass (ControlNet). A still is fine: the nearest frame it has is used, and sequences use the first one.
+8. **reload parameters** sets the node up as it was for a result (workflow, Params, frames, colour). Pick the
    result's EXR in *reload from* (a Nuke ComfyBridge EXR works too), or leave it empty for this node's last job.
 
 <br clear="right">
 
 ## Not yet (Nuke features to port)
 
-Mask input and inpaint comp, extra inputs (aux / layers),
-chunk retry, and Mac / Linux testing.
+Picking a layer (AOV) for an extra input, chunk retry, and Mac / Linux testing.

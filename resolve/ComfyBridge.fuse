@@ -524,6 +524,10 @@ function Create()
     -- image ports next, so the node is usable even if a later control fails
     self:AddControlPage("Controls")
     InImage = self:AddInput("Input", "Input", {LINKID_DataType = "Image", LINK_Main = 1})
+    -- optional: a mask (white = the area to change) and an extra image (reference, depth...) for
+    -- workflows that ask for them; only read at Send
+    InMask = self:AddInput("Mask", "Mask", {LINKID_DataType = "Image", LINK_Main = 2, INP_Required = false})
+    InAux = self:AddInput("Aux", "Aux", {LINKID_DataType = "Image", LINK_Main = 3, INP_Required = false})
     OutImage = self:AddOutput("Output", "Output", {LINKID_DataType = "Image", LINK_Main = 1})
 
     InServer = self:AddInput("server (empty = local, or 'cloud')", "Server", {
@@ -553,6 +557,15 @@ function Create()
     InWorkSize = int_slider("working size (0 = original)", "WorkSize", 0, 2048, 0)
     self:EndControlNest()
     gap("Gap3")
+
+    self:BeginControlNest("Mask", "MaskNest", false)
+    InMaskGrow = int_slider("mask grow (px)", "MaskGrow", -20, 50, 8)
+    InComp = self:AddInput("comp result over plate with mask", "CompOverPlate", {
+        LINKID_DataType = "Number", INPID_InputControl = "CheckboxControl", INP_Integer = true, INP_Default = 1,
+    })
+    InFeather = int_slider("comp feather (px)", "CompFeather", 0, 50, 6)
+    self:EndControlNest()
+    gap("GapMask")
 
     self:BeginControlNest("Colour", "ColourNest", false)
     InExposure = self:AddInput("send exposure (stops)", "Exposure", {
@@ -718,6 +731,7 @@ local function apply_describe(text)
     end
     local meta, slots = describe_rows(text)
     local info = (meta.name or "?") .. "  [" .. (meta.output or "data") .. ", sequence: " .. (meta.sequence or "no") .. "]"
+    if meta.needs and meta.needs ~= "" then info = info .. "\nneeds: " .. meta.needs end
     if #meta.warn > 0 then info = info .. "\n! " .. table.concat(meta.warn, "\n! ") end
     set_label(InInfo, info)
     set_label(InParamInfo, (meta.desc and meta.desc ~= "") and meta.desc or (meta.name or ""))
@@ -990,6 +1004,12 @@ function recall(time)
     if sets.mode then InMode:SetSource(Number(sets.mode == "sequence" and 1 or 0), 0, 0) end
     if num("chunk") then InChunk:SetSource(Number(num("chunk")), 0, 0) end
     if num("overlap") then InOverlap:SetSource(Number(num("overlap")), 0, 0) end
+    if num("mask_grow") then InMaskGrow:SetSource(Number(num("mask_grow")), 0, 0) end
+    if num("comp_feather") then InFeather:SetSource(Number(num("comp_feather")), 0, 0) end
+    if sets.comp_over_plate ~= nil and sets.comp_over_plate ~= "" then   -- ("comp" is the comp's name)
+        local c = tostring(sets.comp_over_plate):lower()
+        InComp:SetSource(Number((c == "true" or c == "1") and 1 or 0), 0, 0)
+    end
     if num("work_size") then InWorkSize:SetSource(Number(num("work_size")), 0, 0) end
     if num("exposure") then InExposure:SetSource(Number(num("exposure")), 0, 0) end
     for key, pair in pairs({project = {InProject, PROJECT_ID}, send = {InSendAs, SEND_ID},
@@ -1158,11 +1178,23 @@ local function send(req, img, jobdir)
     if last < first then error("last frame is before first frame") end
     if last - first + 1 > 300 then error("more than 300 frames: shorten the range") end
     local frames = {__array = true}
+    local function source(input, t)
+        local ok, im = pcall(function() return input:GetSource(t, req:GetFlags()) end)
+        return ok and im or nil
+    end
+    local n_mask, n_aux = 0, 0
     for t = first, last do
         local fimg = img
         if t ~= req.Time then fimg = InImage:GetSource(t, req:GetFlags()) end
         if not fimg then error("no input image at frame " .. t) end
         dump_cbf(fimg, jobdir .. SEP .. CACHE .. SEP .. string.format("plate.%04d.cbf", t))
+        for _, pair in ipairs({{InMask, "mask"}, {InAux, "aux"}}) do
+            local im = source(pair[1], t)
+            if im then
+                dump_cbf(im, jobdir .. SEP .. CACHE .. SEP .. string.format("%s.%04d.cbf", pair[2], t))
+                if pair[2] == "mask" then n_mask = n_mask + 1 else n_aux = n_aux + 1 end
+            end
+        end
         frames[#frames + 1] = t
     end
     local md = img.Metadata or {}
@@ -1176,6 +1208,8 @@ local function send(req, img, jobdir)
         first = first, last = last, mode = (InMode:GetValue(req).Value == 1) and "sequence" or "frames",
         chunk = InChunk:GetValue(req).Value, overlap = InOverlap:GetValue(req).Value,
         work_size = InWorkSize:GetValue(req).Value,
+        mask_grow = InMaskGrow:GetValue(req).Value, comp_over_plate = InComp:GetValue(req).Value == 1,
+        comp_feather = InFeather:GetValue(req).Value,
         exposure = InExposure:GetValue(req).Value,
         project = PROJECT_ID[InProject:GetValue(req).Value + 1],
         send = SEND_ID[InSendAs:GetValue(req).Value + 1],
@@ -1186,6 +1220,7 @@ local function send(req, img, jobdir)
         version = VERSION, server = InServer:GetValue(req).Value or "", workflow = meta.file,
         frames = frames, mode = settings.mode, chunk = settings.chunk, overlap = settings.overlap,
         work_size = settings.work_size,
+        mask_grow = settings.mask_grow, comp_over_plate = settings.comp_over_plate, comp_feather = settings.comp_feather,
         gamma = gamma, colorspace = md.ColorSpace, project = settings.project, send = settings.send,
         exposure = settings.exposure, output = settings.output, match_format = settings.match_format,
         params = params, param_warnings = bad, params_snapshot = snapshot, node_name = self.Name,
@@ -1202,7 +1237,8 @@ local function send(req, img, jobdir)
         cmd = '"' .. python() .. '" "' .. helper_home() .. '/cb_helper.py" run "' .. jobdir .. '" --no-wait &'
     end
     os.execute(cmd)
-    print("[ComfyBridge] sent " .. #frames .. " frame(s) to the helper: " .. jobdir)
+    print("[ComfyBridge] sent " .. #frames .. " frame(s) to the helper (" .. n_mask .. " mask, "
+          .. n_aux .. " aux): " .. jobdir)
 end
 
 function Process(req)

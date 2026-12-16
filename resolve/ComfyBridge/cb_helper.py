@@ -35,7 +35,8 @@ from comfybridge.client import ComfyClient, ComfyError, is_cloud  # noqa: E402
 from comfybridge.workflows import (SAVE_TYPES, adapt_for_cloud, apply_server_options,  # noqa: E402
                                    build_prompt, cloud_unsupported, find_node, library_kind,
                                    load_workflow, output_images, param_specs,
-                                   resolve_model_files, scan_library, wait_for)
+                                   resolve_model_files, scan_library, slot_specs, wait_for)
+from comfybridge.workflows import SLOT_FROM  # noqa: E402
 
 VERSION = "0.1.1"
 
@@ -100,14 +101,15 @@ def find_workflow(ref):
     raise ComfyError("Workflow not found: %s" % ref)
 
 
-def unsupported(meta):
-    """Features of the Nuke version this Resolve version does not have yet."""
+def needs(meta):
+    """What the workflow needs on the node's Mask / Aux inputs, for its info line."""
     out = []
     if meta.get("mask_node"):
-        out.append("a mask input")
-    if meta.get("inputs"):
-        out.append("extra inputs (%s)" % ", ".join(
-            str(d.get("label") or d.get("node")) for d in meta["inputs"]))
+        out.append("Mask input (white = the area to change)")
+    aux = [str(d.get("label") or d.get("node")) for d in (meta.get("inputs") or [])
+           if str(d.get("from", "plate")).lower() == "aux"]
+    if aux:
+        out.append("Aux input: " + ", ".join(aux))
     return out
 
 
@@ -177,9 +179,8 @@ def describe(workflow, server):
             ("meta", "send_exposure", 0 if meta.get("send_exposure") is False else 1)]
     if note:
         rows.append(("meta", "warn", note))
-    miss = unsupported(meta)
-    if miss:
-        rows.append(("meta", "warn", "needs %s: not in the Resolve version yet" % " and ".join(miss)))
+    if needs(meta):
+        rows.append(("meta", "needs", "; ".join(needs(meta))))
     if left:
         rows.append(("meta", "warn", "%d parameters do not fit in the node: %s"
                      % (len(left), ", ".join(s["label"] for s in left))))
@@ -350,6 +351,73 @@ def plate_path(job, f):
     return p if os.path.exists(p) else job.path("plate.%04d.cbf" % f)   # jobs from before the cache folder
 
 
+def input_path(job, kind, f):
+    """Frames the Fuse dumped from its Mask / Aux inputs (kind "mask" or "aux")."""
+    return job.path(CACHE, "%s.%04d.cbf" % (kind, f))
+
+
+def nearest_input(job, kind, f, frames):
+    """The input's dump at frame f, else the nearest one (a still on Aux may exist at one frame only)."""
+    if os.path.exists(input_path(job, kind, f)):
+        return input_path(job, kind, f)
+    have = [g for g in frames if os.path.exists(input_path(job, kind, g))]
+    return input_path(job, kind, min(have, key=lambda g: abs(g - f))) if have else None
+
+
+def mask_channel(img, size=None):
+    """Mask (H, W) 0-1 from a dumped image: its alpha, or its grey (R) when the image is opaque."""
+    m = img[..., 3] if img.shape[2] > 3 else img[..., 0]
+    if img.shape[2] > 3 and float(m.min()) > 0.999:
+        m = img[..., 0]
+    m = np.clip(m, 0.0, 1.0).astype(np.float32)
+    if size and (m.shape[1], m.shape[0]) != tuple(size):
+        m = np.clip(cb_io.resize(m[..., None], size[0], size[1])[..., 0], 0.0, 1.0)
+    return m
+
+
+def _dilate(m, r):
+    """Max over a (2r+1) square, separable."""
+    for axis in (0, 1):
+        out = m.copy()
+        for k in range(1, r + 1):
+            fwd = np.roll(m, k, axis)
+            back = np.roll(m, -k, axis)
+            if axis == 0:
+                fwd[:k], back[-k:] = m[:1], m[-1:]
+            else:
+                fwd[:, :k], back[:, -k:] = m[:, :1], m[:, -1:]
+            np.maximum(out, fwd, out=out)
+            np.maximum(out, back, out=out)
+        m = out
+    return m
+
+
+def grow(m, px):
+    """Grow (px > 0) or shrink (px < 0) a mask, in pixels."""
+    px = int(px or 0)
+    if px > 0:
+        return _dilate(m, px)
+    if px < 0:
+        return 1.0 - _dilate(1.0 - m, -px)
+    return m
+
+
+def soften(m, px):
+    """About a Gaussian blur of `px` pixels: three box blurs (edges held)."""
+    r = int(round(float(px or 0) / 3.0))
+    if r <= 0:
+        return m
+    for _ in range(3):
+        for axis in (0, 1):
+            pad = [(0, 0), (0, 0)]
+            pad[axis] = (r + 1, r)
+            c = np.cumsum(np.pad(m, pad, mode="edge"), axis=axis, dtype=np.float64)
+            hi = c[2 * r + 1:] if axis == 0 else c[:, 2 * r + 1:]
+            lo = c[:-(2 * r + 1)] if axis == 0 else c[:, :-(2 * r + 1)]
+            m = ((hi - lo) / (2 * r + 1)).astype(np.float32)
+    return m
+
+
 def check_models_present(job, client, no_model, params):
     """Stop before uploading when the server lacks a model file the workflow loads (a model
     picked in Params instead is fine). Comfy Cloud lists models unreliably: only logged there."""
@@ -466,14 +534,15 @@ def run(job):
 
     path = find_workflow(j["workflow"])
     wf, meta = load_workflow(path)
-    miss = unsupported(meta)
-    if miss:
-        raise ComfyError("This workflow needs %s, which the Resolve version does not have yet."
-                         % " and ".join(miss))
     if client.cloud and cloud_unsupported(wf):
         adapt_for_cloud(wf)  # raises with the list
     no_model = resolve_model_files(wf, client.object_info)
-    load_id = find_node(wf, str(meta.get("plate_node") or ""), ("LoadImage",))
+    mask_id = str(meta.get("mask_node") or "")
+    slots = slot_specs(wf, meta)
+    if mask_id and mask_id not in wf:
+        raise ComfyError("The workflow metadata names mask node '%s', which does not exist." % mask_id)
+    taken = set([mask_id] + [sl["node"] for sl in slots]) - {""}
+    load_id = find_node(wf, str(meta.get("plate_node") or ""), ("LoadImage",), exclude=taken)
     save_id = find_node(wf, str(meta.get("save_node") or ""), SAVE_TYPES)
     specs = param_specs(wf, meta)
     # values read by the node's panel at Send (reliable); the render-side read is the fallback
@@ -514,10 +583,27 @@ def run(job):
                              "Set a chunk size of %d or less, with an overlap of about 8 frames." % (mx, len(frames), mx))
         seq.check_mode(kind, chunk_size if split else len(frames), meta)
 
-    # 1. plate frames -> display PNGs
+    has_mask = any(os.path.exists(input_path(job, "mask", f)) for f in frames)
+    has_aux = any(os.path.exists(input_path(job, "aux", f)) for f in frames)
+    if (mask_id or any(SLOT_FROM[sl["from"]] == "mask" for sl in slots)) and not has_mask:
+        raise ComfyError("This workflow needs a mask: connect one to the node's Mask input "
+                         "(white = the area to change), then Send again.")
+    aux_slots = [sl["label"] for sl in slots if SLOT_FROM[sl["from"]] == "aux"]
+    if aux_slots and not has_aux:
+        raise ComfyError("This workflow needs an image on the node's Aux input (%s), then Send again."
+                         % ", ".join(aux_slots))
+    if has_mask and not mask_id:
+        job.log("this workflow has no mask node: the Mask input is only used for the comp over the plate")
+    mask_grow = int(j.get("mask_grow", 8) or 0)
+    comp = has_mask and j.get("comp_over_plate", True) is not False and not is_data   # ("comp" is the comp's name)
+    feather = float(j.get("comp_feather", 6) or 0)
+
+    name = j.get("node_name") or "ComfyBridge"
+
+    # 1. plate frames -> display PNGs (and the mask, grown and softened like Nuke's)
     in_dir = job.path("_in")
     os.makedirs(in_dir, exist_ok=True)
-    plate_png, plate_size, alphas = {}, None, {}
+    plate_png, plate_size, alphas, mask_png = {}, None, {}, {}
     work = None
     for i, f in enumerate(frames):
         job.status("running", "Preparing frame %d (%d/%d)" % (f, i + 1, len(frames)))
@@ -530,8 +616,42 @@ def run(job):
         cb_io.write_png8(p, disp)
         plate_png[f] = p
         alphas[f] = img[..., 3]
+        if mask_id and has_mask:
+            m = soften(grow(mask_channel(cb_io.read_cbf(nearest_input(job, "mask", f, frames)), plate_size),
+                            mask_grow), 2)
+            m = cb_io.resize(np.repeat(m[..., None], 4, axis=2), work[0], work[1])
+            mask_png[f] = os.path.join(in_dir, "mask.%04d.png" % f)
+            cb_io.write_png8(mask_png[f], m)
 
-    name = j.get("node_name") or "ComfyBridge"
+    def slot_files(f):
+        """{workflow node: local file} for the extra inputs at frame f."""
+        out = {}
+        for sl in slots:
+            src = SLOT_FROM[sl["from"]]
+            if src == "plate":
+                img = cb_io.read_cbf(plate_path(job, f))
+            elif src == "aux":
+                img = cb_io.read_cbf(nearest_input(job, "aux", f, frames))
+            else:
+                m = mask_channel(cb_io.read_cbf(nearest_input(job, "mask", f, frames)), plate_size)
+                img = np.dstack([m, m, m, np.ones_like(m)])
+            rgb = img[..., :3]
+            if not sl["exr"]:
+                rgb = rt.to_display_data(rgb) if sl["data"] else rt.to_display(rgb)
+            if sl["mono"]:
+                rgb = np.repeat(rgb.mean(axis=2, keepdims=True), 3, axis=2)
+            w, h = (work if (rgb.shape[1], rgb.shape[0]) == plate_size
+                    else work_dims(rgb.shape[1], rgb.shape[0], int(j.get("work_size") or 0)))
+            rgb = cb_io.resize(rgb, w, h)
+            dst = os.path.join(in_dir, "x%d.%04d.%s" % (sl["n"], f, "exr" if sl["exr"] else "png"))
+            (cb_io.write_exr if sl["exr"] else cb_io.write_png8)(dst, rgb)
+            out[sl["node"]] = dst
+        return out
+
+    def upload_slots(f, tag):
+        return dict((nid, client.upload_image(path, "%s_%s_x%s%s" % (name, tag, nid, os.path.splitext(path)[1])))
+                    for nid, path in slot_files(f).items())
+
     info_base = {"version": VERSION, "host": "resolve", "node": name, "comp": j.get("comp", ""),
                  "workflow": os.path.basename(path), "workflow_name": meta.get("name") or "",
                  "server": "cloud" if client.cloud else "local",
@@ -561,16 +681,21 @@ def run(job):
                 shared = sum(1 for f in weights if len(weights[f]) > 1)
                 job.log("%d chunks of up to %d frames%s" % (len(chunks), max(len(c) for c in chunks),
                         (", %d frame(s) shared and cross-faded" % shared) if shared else ""))
-            uploaded = {}
+            uploaded, umask = {}, {}
             for i, f in enumerate(frames):
                 job.status("running", "Uploading frame %d (%d/%d)" % (f, i + 1, len(frames)))
                 uploaded[f] = client.upload_image(plate_png[f], "%s_seq_%04d.png" % (name, f))
+                if f in mask_png:
+                    umask[f] = client.upload_image(mask_png[f], "%s_seq_%04d_mask.png" % (name, f))
+            extra = upload_slots(frames[0], "seq") if slots else {}   # extra inputs: once, from the first frame
             prompts = []
             for ci, chunk in enumerate(chunks):
                 names, _ = seq.pad_names([uploaded[f] for f in chunk], cons.get("frames_rule"))
+                mnames = seq.pad_names([umask[f] for f in chunk], cons.get("frames_rule"))[0] if umask else None
                 p = build_prompt(wf, load_id, save_id, names[0], "comfy_bridge/%s_seq_c%02d" % (name, ci),
-                                 is_data, True, params)
-                p = seq.expand_to_sequence(p, load_id, names)
+                                 is_data, True, params, mask_id if mnames else None,
+                                 mnames[0] if mnames else None, extra)
+                p = seq.expand_to_sequence(p, load_id, names, mask_id if mnames else None, mnames)
                 batch_id = ("cbseq_%s_b00" % load_id) if len(names) <= seq.BATCH_MAX else ("cbseq_%s_ball" % load_id)
                 if batch_id in p:
                     seq.apply_size_multiple(p, batch_id, save_id, work[0], work[1], cons.get("size_multiple"),
@@ -600,8 +725,11 @@ def run(job):
             for i, f in enumerate(frames):
                 job.status("running", "Uploading frame %d (%d/%d)" % (f, i + 1, len(frames)))
                 img_name = client.upload_image(plate_png[f], "%s_%04d.png" % (name, f))
+                mask_name = (client.upload_image(mask_png[f], "%s_%04d_mask.png" % (name, f))
+                             if f in mask_png else None)
+                extra = upload_slots(f, "%04d" % f) if slots else {}
                 p = build_prompt(wf, load_id, save_id, img_name, "comfy_bridge/%s_%04d" % (name, f),
-                                 is_data, True, params)
+                                 is_data, True, params, mask_id if mask_name else None, mask_name, extra)
                 if client.cloud:
                     p = adapt_for_cloud(p)
                 if not jobs:
@@ -647,6 +775,10 @@ def run(job):
         if match and plate_size and (img.shape[1], img.shape[0]) != plate_size:
             out_rgb = cb_io.resize(out_rgb, plate_size[0], plate_size[1])
             a = cb_io.resize(a, plate_size[0], plate_size[1])
+        if comp and (out_rgb.shape[1], out_rgb.shape[0]) == plate_size:
+            m = soften(grow(mask_channel(cb_io.read_cbf(nearest_input(job, "mask", num, frames)), plate_size),
+                            mask_grow), feather)[..., None]
+            out_rgb = cb_io.read_cbf(plate_path(job, num))[..., :3] * (1.0 - m) + out_rgb * m
         if matte:
             if float(a.min()) > 0.999:
                 a = out_rgb[..., 0:1].copy()   # matte came back as grey RGB: put it in the alpha too
@@ -660,11 +792,12 @@ def run(job):
     nums = sorted(results)
     cb_io.write_json(job.path("done.json"), {"frames": nums, "width": size[0], "height": size[1],
                                              "data": is_data, "seconds": round(time.time() - t0, 1)})
-    for f in frames:   # the plate dumps are only needed to send (~33 MB a frame at UHD)
-        try:
-            os.remove(plate_path(job, f))
-        except OSError:
-            pass
+    for f in frames:   # the input dumps are only needed to send (~33 MB a frame at UHD)
+        for path in (plate_path(job, f), input_path(job, "mask", f), input_path(job, "aux", f)):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
     job.status("done", "%s: %d frame(s) %d-%d, %dx%d, %.0f s" % (
         os.path.basename(job.dir), len(nums), nums[0], nums[-1], size[0], size[1], time.time() - t0))
 
